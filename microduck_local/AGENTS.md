@@ -1,0 +1,1868 @@
+# Training playbook for agents (and humans)
+
+Read this before touching rewards, observations, behaviors, or training code.
+It encodes the invariants of the deployment contract and the lessons this
+project paid for in wasted training runs. `README.md` covers what each command
+does; this file covers how not to fool yourself.
+
+## The invariants (do not negotiate with these)
+
+- **61-dim obs / 14-action contract.** Policies are hot-swapped on the robot
+  behind one shared ONNX interface (`contract.py`, mirrored from upstream
+  `microduck_rl/scripts/infer_policy.py`). Never change the obs layout
+  per-task. Unused command slots are zero-padded and keep tiny sampling
+  ranges so the normalizer stays alive — never removed.
+- **Penalty terms are ≤ 0 by construction.** A training callback aborts the
+  run if any episode's penalty sum goes positive (a double-negation bug
+  shipped once; the guard stays).
+- **Domain randomization restores compile-time defaults before applying.**
+  It must never accumulate across resets. `tests/test_env_contract.py` and
+  `tests/test_walk_env_physics.py` lock this — for every field in
+  `walk_env.DR_MODEL_FIELDS` (mass, inertia, CoM, armature, friction) and
+  the `mj_setConst` outputs that depend on them. A new randomized quantity
+  joins those tuples, gets a knob with the upstream range as its default,
+  and gets a test that shows it LANDS in the model.
+- **The IMU blocks of the obs are refreshed after the substep loop**
+  (`_refresh_derived`). Without it gyro / gravity / trunk height describe
+  the state one substep before the joint blocks. Don't remove it, and don't
+  "upgrade" it to `mj_step1`: that rebuilds the constraint rows the BAM
+  friction scan reads without solving them.
+- **Velocity pushes are part of the walk env's DR and OFF in every
+  behavior recipe** (`BehaviorEnv` defaults `push_robot=False`). Turning
+  them on for a trick is an experiment to name and measure, not a fix.
+- **ONNX ships with the obs normalizer baked in** (`export-walk`). A raw
+  checkpoint is not a deliverable.
+- **`joint_vel` lags one control step** (Dynamixel moving-average), matching
+  training and hardware. Don't "fix" it.
+- Tests in `tests/` are contract locks, including a regression test that the
+  shipped `alpha_walking.onnx` survives upright in this env. Run
+  `uv run --with pytest pytest tests/` before and after your change.
+- **A second robot is a `RobotSpec`, never a fork of `walk_env`**
+  (`robots/spec.py`). The env resolves its body by NAME from the spec —
+  base body, gyro sensor, floor, foot pads, stand keyframe, joints, default
+  pose, action scale. Two rules hold when you add one:
+  1. the duck path stays bit-identical (hash a 200-step rollout under `xml`
+     and `bam` against the previous code — `tests/test_robot_spec.py` pins
+     the ids and names the spec resolves to);
+  2. a name the model does not have RAISES at construction. It used to come
+     back as id -1, and a mistyped foot pad then paid no air-time reward
+     with nothing anywhere saying so.
+  The duck's 61/14 contract is not negotiable for the DUCK; another body has
+  its own layout, and the one thing that must never happen is a policy
+  stepped in a body whose observation width differs from its input.
+- **The G1 is a lab contract, not a sim2real one.** Its 99-d layout carries
+  base LINEAR velocity, which no real humanoid observes without state
+  estimation. Prototype and demo with it; never present a G1 policy trained
+  here as deployable. `bam` is refused for it (an XL330 identification does
+  not describe a 34 kg humanoid's actuators).
+
+## Reward design rules
+
+- **Never reward what the policy cannot observe.** The obs contract has no
+  yaw and no world position. A heading- or world-anchored reward term is
+  unlearnable noise — one such term produced 30M steps of circling that
+  looked like an optimizer problem. Straightness/heading belongs to the
+  velocity commander, not the reward. Before adding a term, point at the obs
+  indices that let the policy see what you're scoring.
+- **A task the robot must SENSE puts its sensing in the command slots, in
+  the robot's own terms.** `find_ball` has no ball in the physics: the env
+  projects a point through the robot's `head_camera` and writes what a
+  detector would report (bearing across/up the frame, seen, a gyro-
+  dead-reckoned memory of which side it went) into the four head slots,
+  with the detector's cadence and jitter. The reward may use the true
+  bearing (privileged, like every reward here); the obs may not. The
+  memory slot exists because the policy is memoryless: without it the
+  ball rolling out of frame leaves nothing observable to say which way to
+  look, and the daemon can produce it with one gyro integral.
+- **A symmetric observation leaves the mean nothing to learn.** With the
+  ball equally likely on either side and no cue in the obs, "turn left"
+  and "turn right" carry the same advantage, the mean head-yaw action sits
+  at zero, and the exploration noise does the finding: the first find_ball
+  export stood and stared at a ball 42° off while the stochastic trainer
+  saw it half the time. Diagnose it by probing the exported ONNX directly
+  (feed one obs, vary one slot, read the action) — the network had learned
+  every slot's sign correctly; the failure was in what the obs could not
+  say. Break the tie in the obs (a belief slot with a fixed convention
+  when nothing is known), never by hoping PPO finds a side.
+- **A memoryless policy cannot sweep.** A search is a limit cycle in head
+  yaw and 2M PPO steps produced a static gaze-vs-belief instead. Give it a
+  clock (sin/cos of a phase in two command slots, the imitation recipe's
+  trick) and the sweep becomes a static mapping. Same rule as the phase
+  signal: anything the policy must do *over time* needs time in the obs.
+- **Mind MuJoCo's velocity frames.** `mj_objectVelocity(..., flg_local=0)`
+  is the world frame; naive indexing once rewarded a sideways shuffle as
+  "forward". When you write a term that reads a velocity, print it in a pose
+  you can reason about first.
+- **No jackpots.** Dense, bounded shaping beats sparse windfalls; a term a
+  policy can spike once and farm will get farmed. (Inherited from upstream
+  `microduck_rl/AGENTS.md`, which is worth reading in full.)
+- **Subclassing a task: RETARGET a term, never switch it off — and check it
+  is not FLAT where the policy starts.** This is the most repeated mistake in
+  this repo: five retrains in one day (2026-09-14, the G1 squat and karate
+  strikes). When a new task inherits a reward, the reasoning "this term now
+  pays for the wrong thing, so weight 0" feels obviously right and is almost
+  always wrong. An objection to a term's TARGET is not an objection to the
+  term; zeroing it deletes the only description of that aspect of the task and
+  leaves a proxy that FAILURE also satisfies. Measured:
+  - `W_POSE = 0` on the squat ("a squat is precisely not the default pose"):
+    nothing then priced the configuration, only "be 20 cm lower" — and the
+    cheapest way to drop a pelvis 20 cm is to pitch forward over the ankles.
+    2 of 3 seeds ended face-down while the height term paid 5.42 of 6.0.
+  - `W_HEIGHT = 0` on the punch ("a strike is not defined by pelvis height"):
+    nothing paid to stay up, so it sagged from 0.735 m to 0.48 and tripped its
+    own fall floor on 5/5 seeds.
+  The second form is a term left ON at a width that is flat where the policy
+  actually is, which is the same bug wearing a number: `STRIKE_STD2 = 0.35`
+  paid a STANDING robot 0.00 of 6, so the punch abandoned the pose entirely
+  (27° mean joint error); the idle's `HEIGHT_STD2 = 0.004` is e^-14 at the
+  0.24 m sag that really happened, so there was no gradient back up.
+  Two questions before you commit a weight or a width. **What else satisfies
+  the terms that remain?** If collapsing, folding or sagging does, the term
+  you are zeroing is load-bearing and needs a new target. **What does this
+  term pay at the policy's STARTING state, and at the failure state I am
+  trying to price out?** Print both numbers; a term that pays ~0 at both is
+  decoration. A retarget is usually a one-line hook (`pose_target_rel()`,
+  `target_height()`) whose base returns the old behaviour, so the original
+  task is provably unchanged.
+- **A pose that meets every number can still be wrong to look at, and that
+  needs its own term.** The first squat that held its height, uprightness and
+  foot contacts for 60 s on 5/5 seeds did it with its back twisted 30° and one
+  arm folded onto its thigh, because `pose` spread ONE Gaussian over all 29
+  joints at std2 4.0 — ~1.05 rad² of upper-body error still paid 0.77 of it.
+  A separate tight `carriage` term (waist + arms, std2 0.25) fixed it in one
+  retrain and made the HEIGHT more accurate too. Score the joints that decide
+  how it *looks* separately from the ones it *balances* with, and never let
+  the two sets overlap: on the punch, `carriage` covered exactly the punching
+  joints and paid 0.00 at the target, i.e. it was charging the robot for
+  striking.
+- Composable extras belong in the **term catalog** in `behaviors/core.py`
+  (`head_up`, `flat_feet`, `calm_body`, `smooth_torque`, …) so the viewer's
+  teach panel can offer them as sliders. A trick that "looks wrong" usually
+  needs a catalog term, not a new bespoke one.
+- **Reward design cannot fix an exploration gap.** If rollouts never contain
+  the target skill — not even transiently, not even stochastically — no term,
+  weight, gate, or ramp will teach it: the value of a state that is never
+  sampled is never learned. This cost a full night on the headstand: five
+  recipe variants (extended pay ramps, persistence bonuses, 3× gradient on
+  the missing motion, penalty/terminal removal, still spawns) all converged
+  to the same easy local pose, because a held *extended* headstand is not
+  samplable under honest BAM servos from random behavior. The fix was never
+  in the reward: ladder the **physics** — a strong-servo (`xml`) drill stage
+  with ~80% dropped-in spawns made the skill appear in rollouts within
+  minutes, then the servos step back down to honest BAM. Diagnose with one
+  question before touching terms: "does ANY rollout ever do the thing?" If
+  no, change the world, not the pay.
+- **Curriculum stages may ladder only physics, spawns, and strictness —
+  never the reward.** The first staged era failed because rungs carried
+  their own term edits and every rung grew its own exploit to nap in. The
+  headstand ladder keeps the identical sealed term set in every stage
+  (a test enforces the stage-env knob allowlist), so a stage can make the
+  world easier or the judging stricter, but never change what is paid.
+  The viewer's per-stage weight sliders (`/teach` `stageWeights`) are the
+  deliberate exception, and the asymmetry is the point: a human watching a
+  rung stall can re-price it live, but what they produce is an experiment,
+  not a recipe. `CurriculumStage` has no weights field to persist one into,
+  so a stage tuning that works has to earn its way back as a term or a
+  physics knob before it can ship.
+
+- **When no reward can find the motion, DRAW it.** Six reward formulations
+  and four start points all converged the G1's kick to ~0.1 m (roadmap
+  13.3); the same kick posed in the 🎬 editor with the IK solver was 0.62 m
+  high and balanced in every frame in twenty milliseconds of solves, and
+  `imitate` / `g1_imitate` turns it into a tracking problem. The rule from
+  the duck's backflip holds for every body: choreography is authored, RL
+  solves the physics. The editor works for any `RobotSpec` (`pose.py`:
+  `/joints?robot=`, `/pose`, `/ik`, `render-clip`), so "the G1 has no
+  animation tools" is no longer a reason to grind on weights.
+- **The IK solver has to respect the root trap too.** The pelvis is the free
+  joint. Two feet pinned with the root held is a CLOSED chain — a "weight
+  over the left foot" request stalled 6 mm short, served by the arms — so
+  `solve_ik` frees the root's translation whenever the goals span more than
+  one limb, and the editor draws in a frame anchored on the grounded soles
+  (the feet stay, the hips move). And a soft constraint at equal weight with
+  a hard one is a trade: a pinned foot's `level` row against its ankle-roll
+  stop SLID the foot 5 cm to buy back tilt. Position is the promise; level
+  is a 0.2-weight preference, and a joint on its stop has its column
+  dropped.
+
+## If it MOVES the robot, it happens where he can SEE it
+
+**This rule says MOVES, not "trains", and the wording is the point.** It used
+to say "launch training through the lab", and on 2026-10-04 that let hours of
+work hide in plain background shells — CEM trajectory searches, timing scans,
+recovery sweeps, an assist-force study — every one of them stepping the physics
+for minutes at a time with nothing on the stage but finished runs lying on the
+floor. Jonathan asked twice why he could not see anything. None of it was
+"training", and all of it was the robot moving. **"It isn't training" is not an
+exemption.**
+
+| what you are doing | how it becomes visible |
+|---|---|
+| training a policy | `POST /teach` (below) |
+| a search, sweep or optimisation over motions | pose it as a `/teach` job if you can; otherwise cap it at a minute and **render the best candidate** with `render-rollout` before you report |
+| a one-off probe that prints numbers | fine unattended — but if the CONCLUSION is about motion, render it first |
+| a battery or paired A/B | the stated exception (`MICRODUCK_RUNS_DIR`) — say so out loud when you start |
+
+Two further things that are part of the same rule, both learned the hard way:
+
+* **Say where it is running, with the URL, as you start it** — not afterwards.
+* **A job that finishes inside one turn was never seen.** The lab reaps the
+  trainee the moment it ends, so a 30-minute chain launched and reported in the
+  same turn leaves an empty stage. Warn up front, and check back DURING the run
+  rather than only at the end.
+
+**A run started with a bare `uv run train-*` is invisible.** The human who
+asked for it cannot watch it, cannot see the reward breakdown move, cannot
+stop it, and finds out how it went only when you report — which means they are
+trusting your summary of a thing they were never shown. Start it through the
+lab instead:
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/teach \
+     -H 'Content-Type: application/json' -d '{"text": "do a squat"}'
+```
+
+The lab then runs the recipe's whole curriculum, streams `progress.jsonl` into
+the teach card, loads each `live.onnx` snapshot onto the 🎓 trainee on stage,
+and the viewer at `http://localhost:63317` shows the robot practising, live,
+while the numbers move. That is the point: **the human watching the stage
+catches things the reward curves do not.** Every diagnosis in Track 13 started
+that way — an idle "getting worse and going into weird positions", a squat
+that met every number with its back twisted, a kick that held one leg when it
+had been asked to recover.
+
+If the backend is holding stale code, restart it (it does not hot-reload the
+env modules; the viewer does, so leave it running) and then POST:
+
+```bash
+bash .claude/skills/restart-servers/restart.sh --backend-only
+```
+
+### POSTing is not the same as being WATCHED — check the stage, every time
+
+Launching through the lab is only half the rule. On 2026-09-25 a three-stage
+MOSS pick chain was POSTed to `/teach`, ran all 2.5M steps and finished, and
+the person who asked for it **saw nothing at all** — then reasonably asked why
+it was not being trained in the lab. It was. It was invisible anyway, for
+reasons that are all checkable in one command, so check them:
+
+```bash
+uv run --with websockets python scripts/stage_check.py 127.0.0.1:8788
+```
+
+**There is no GET for the roster** — it exists only in the streamed frames, so
+`curl` cannot answer this. `/state` is a 404, and its body parses to zero
+ducks if you are careless, which is a false alarm that reads exactly like the
+real failure: on 2026-09-25 it sent this investigation after a bug that was
+not there while the four MOSS bodies on stage were perfectly visible. Read a
+real frame.
+
+**A lab that has just restarted has an EMPTY stage.** The roster is not
+rebuilt for you. The teach job's trainee is then the only body on it, and the
+moment the job finishes that trainee is reaped and the stage goes blank again.
+Somebody who looks a minute later sees an empty room and concludes, correctly
+from what is in front of them, that nothing ever ran. `0 ducks on stage` while
+`/teach/status` says `training` is the signature of this, and it means the
+person is being asked to trust your summary of something they were never
+shown — the exact failure the section above exists to prevent.
+
+So, after the POST and before saying "you can watch it":
+
+1. **A real frame carries the trainee** (`scripts/stage_check.py` — read
+   ALL its lines). Finished jobs' trainees are reaped when the next job
+   starts, and a restart brings back only the NEWEST trainee (each one steps
+   a full env in the 50 Hz loop: eight left behind pinned the lab at ~90% of
+   a core, /sim at RTF 0.12). Expect at most one old one beside the live one
+   — the live trainee's id is in `/teach/status`. Clear one by hand with
+   `{"remove_duck": "<id>"}` on the lab websocket.
+2. **Tell them the URL, with the port of the lab you actually launched on.**
+   `http://localhost:63317` reads `127.0.0.1:8788` by default; a scratch lab
+   needs `?lab=127.0.0.1:8799`. A tab left pointing at the other one is a tab
+   that shows an empty stage while a job runs perfectly. A scratch lab (any
+   port but 8788) keeps its own `lab-state-<port>.json` and **exits by itself
+   after 30 min with no viewer and no training** (`--idle-exit MIN`, 0 =
+   never) — one from a filming session ran three days at ~20% of a core, and
+   its `--fresh` had deleted the main lab's roster. Stop what you start.
+3. **Check again while it is still running**, not after. A chain that finishes
+   inside one of your turns was never watched, whatever the log says.
+
+### The training loop is a TOOL, not a conversation
+
+`uv run python scripts/watch_training.py` blocks until the active teach run
+finishes and then prints `scripts/pick_report.py` (picks, can displacement,
+base command, chassis turn, floor dragging, torque saturation, and the
+wrist-vs-axis slope with its p) and `scripts/reward_budget.py` (what every
+reward term is worth per episode). Run it in the BACKGROUND so its exit is
+what brings you back, instead of a human having to ask whether training is
+done — they asked four times on 2026-09-25 and every answer cost a hand-built
+probe that had to be re-derived.
+
+The `.claude/skills/train-loop` skill documents the whole cycle. The one rule
+worth repeating here: **evaluate a policy under the flags it TRAINED with.**
+`moss_env.eval_env_kwargs(run)` reads them off `run.json` — `OBS_FLAGS` for
+what it saw, `DYN_FLAGS` for what it was allowed to do. Getting it wrong does
+not look like a bug, it looks like a finding: an axis-blind policy measured
+0/12 instead of 10/12, a probe missing `publish_size` measured 3 grips instead
+of 63, and a base-locked policy measured 23.7 degrees of chassis turn instead
+of 0.3. The second and third of those happened AFTER the guard existed,
+because it covered some of the flags and read as covering all of them.
+
+### Nineteen ways a measurement here has lied, and the check for each
+
+The first four happened on 2026-09-25, in one session, to numbers that were
+then reported as findings; the fifth on 2026-09-28, and it cost a 48-seed
+battery; the sixth on 2026-09-29, and it survived one; the seventh was under
+all of them the whole time; the eighth was every number in this file agreeing
+while the robot was being damaged. **Nine to fourteen are from the Asimov
+get-up on 2026-10-05/06, where the three things actually blocking the task were
+all instrument faults and not the robot** — and where a clone with the best
+fidelity the robot had ever had scored 0 of 24. None was a subtle statistical
+problem; each was an instrument that could not answer the question it was
+pointed at.
+
+The thread through nine to fourteen, worth naming because it is the one that
+keeps recurring: **an instrument agrees with the half of the world it can see.**
+A loss computed on dead data, a reward priced on joints alone, a return summed
+over a length the policy controls, a median read instead of a paired
+difference — each was internally consistent and each was blind in exactly the
+place the failure lived.
+
+**Seventeen to nineteen are from the Asimov get-up's HOLD, on 2026-10-10**,
+and they share a different thread: **a scorer that cannot run, or runs the
+wrong world, reports neither an error nor a result — it reports the one
+number it could still compute.**
+
+**1. Measuring through your own reimplementation instead of the production
+path.** A probe built `MossPickEnv(...)` directly, so `MICRODUCK_MOSS_PICK_RUNG`
+never reached it — the rung is translated to a kwarg by
+`Body.train_env_kwargs`, one layer up. All three rungs returned BYTE-IDENTICAL
+output and were nearly reported as "the rung knob does nothing". The same
+session invented a `/state` endpoint that does not exist.
+→ *Call the function the trainer calls.* If a probe sets up the world itself,
+it is measuring the probe. And assert the setup took: `assert kw["pick_rung"]
+== rung` costs one line and would have caught it instantly.
+
+**2. Absence read as a value.** A 404 body parsed with `d.get("ducks")`
+returned None and printed "0 ducks on stage" — indistinguishable from an empty
+stage. A dead observation slot reads as a perfectly legitimate `0.000`. An
+assignment to a frozen dataclass silently does nothing, so two A/B arms ran the
+same config and produced a null that measured nothing.
+→ *Make missing look different from zero.* Check the status code, assert the
+key exists, and for anything that is supposed to VARY, assert its standard
+deviation is non-zero rather than reading its mean.
+
+**3. A proxy adjacent to the claim.** "The wrist does not aim" was argued from
+travel (max − min), which cannot distinguish moving a lot from arriving
+anywhere; the honest measure is the angle AT THE GRASP regressed on the target
+(sd 2.6 deg against a can axis spanning 54 deg, slope 0.008 deg/deg). "Shoved
+12.8 cm" was cumulative path length, which counts a can jittering against a
+pad — and it UNDERSTATED the effect, forcing a published "not significant"
+verdict to be retracted once net displacement was used instead.
+→ *Write the claim as a sentence, then check the number is its subject.* If the
+claim is "X tracks Y", the measurement is a correlation or a slope, never a
+range.
+
+**4. Calibrated under different conditions from where it is applied.** A shove
+abort was calibrated on whole-episode displacement but applied only before the
+first grip, so the rung predicted to fire on 15% of episodes fired on 1 of 40 —
+nearly shipping a curriculum whose first rung was decoration.
+→ *Calibrate through the same gate the knob acts behind*, and print the rate it
+actually achieves before trusting the ladder (see `check-a-knobs-reachable-set`
+and the `board_margin` no-op that preceded it).
+
+**And the compatibility trap underneath all of them:** a policy's OBSERVATION
+VARIANT is not in its `.onnx`. Filling slots 28-30 for a policy trained while
+they were dead pins three of thirty-two inputs at the clip bound (the
+normalizer's var there is 3e-10) and it stops working — 10/12 -> 0/12 for the
+shipped leg, and 59/60 -> 0/60 inside a probe written to compare policies,
+which set the flag process-wide. Consumers must ask
+`moss_env.obs_env_kwargs(run)` rather than a process environment variable, and
+`test_a_policy_is_evaluated_in_the_observation_it_TRAINED_on` holds that line.
+
+**5. A SENSOR THAT WAS NEVER SAMPLED, behind an overlay that drew it anyway.**
+MOSS's wrist camera had a detector, a `/sim` view cone and a brain reading it,
+and `world/arena` never called `arm_detector.sample` — so `senses.arm_det` was
+None on every tick. A 48-seed A/B of wrist scanning came back **identical, seed
+for seed**, to not scanning; the unit test passed because it handed the brain
+frames by hand. The cone on the map, drawn from the sensor's SPEC, was the thing
+that made it look alive.
+→ *A null that is EXACTLY zero is a disconnected wire, not a result* — an
+intervention that truly does nothing still moves a chaotic sim off its seed.
+And when a test mocks the input, add one that asks the production world for it
+(`test_in_the_yard_the_brain_is_handed_wrist_camera_frames`).
+→ *Draw the instrument from what it DELIVERS, not from its settings.* The same
+overlay drew a wedge from the lens out to the detector's range, claiming floor
+beside the tracks that is below the camera's vertical view; the map now takes
+the reportable band from the robot.
+
+**6. A NAME THAT READS RIGHT AND MEANS THE OPPOSITE.** `pinch_grip="across"`
+is the obvious setting for "close the jaws across this card", and it is the
+wrong one: measured in the room it put the jaw axis **85-89 deg** from the
+card's long axis on EVERY close, squeezing the 40 mm short side, which lifts
+it 0/15 on the bench. `"along"` — which reads like the opposite — drops the
+error to 1.4 deg. The A/B that shipped on the intuitive reading still came out
++card0, so the mistake survived a 20-seed battery and was only caught by
+measuring the ANGLE itself.
+→ *Measure the geometry the knob controls, not just the outcome it is supposed
+to move.* One probe comparing the commanded jaw axis against the object's true
+long axis would have caught it before the battery, and now guards it
+(`test_the_jaws_close_ALONG_a_wide_flat_things_long_axis`).
+
+**7. A TASK THE HARDWARE CANNOT DO, read as a skill the policy lacks.**
+`moss-yard`'s `card0` was left behind in 47 of 48 runs and absorbed days of
+reward, gate and centring work. It is a 60 x 40 x **4 mm** rigid plate, and
+MOSS's pads shut to an 8 mm gap and are 36 mm tall, so they rest on the floor:
+nothing about that grasp was achievable. Remodelled at the same mass and volume
+as a card that is actually crumpled (30 x 20 x 16 mm) it bins **16/16**, and
+the room gets cleaner because the wasted approaches go elsewhere.
+→ *Before tuning a behaviour, check the task is POSSIBLE* — one bench probe
+IK'ing the gripper onto the object at its best pose answers it in minutes, and
+would have come before every battery here.
+→ And when a prop's own docstring says what it is meant to be ("most real
+litter is crumpled rather than flat"), check the asset actually is that. This
+one said it and shipped a flattened plate.
+
+**8. A task score that is fine while the ACTUATORS are not.** `moss-yard`
+binned 87 of 88 props over eight 300 s seeds, and watched on `/sim` the arm
+looked calm — no flailing, no visible clipping. Sampled every 2 ms physics step
+instead (`scripts/probe_moss_safety.py`), the same runs commanded
+`shoulder_pan` **2.750 rad in one 20 ms tick**, drove joints to 13.6 rad/s
+against a 0.75 rad/s deploy envelope, and held `shoulder_pan` at its full
+2.2 N·m clamp for an unbroken **9.2 s** — a cooked servo on the hardware this
+is a rehearsal for. Every mission metric this repo has ever tracked was blind
+to all three, because they are properties of the CONTROL SIGNAL and the
+actuator, not of the outcome.
+→ *Before a behaviour is allowed near hardware, measure the joints, not the
+score:* longest unbroken stall at the torque clamp, peak per-tick command step,
+peak joint speed, torque duty cycle, and contact force between the arm and the
+robot's own body. Durations, not peaks — a servo dies of holding, not of
+hitting. And sample at the PHYSICS step: a three-substep contact is invisible
+at the 50 Hz control tick, which `world/arena.py` already learned for bump
+sensing.
+→ The corollary that made this cheap: the sim's own `forcerange` and joint
+ranges ARE an envelope, even when no datasheet has been measured against them.
+"How long did a position servo sit pinned at the clamp its model declares" is
+answerable today and needs no hardware.
+→ *And measure the score at a horizon where the task is not yet finished.* The
+rate cap that fixed all of the above looked FREE at the benchmark's 300 s
+(-0.12 +- 0.23 binned per seed) and cost **-1.50 +- 0.60** at 180 s, because by
+five minutes the room is clear either way. A score that saturates cannot see a
+slower robot; a safety change is exactly the kind that makes one.
+→ *And the smooth-it-out fix is not free either.* Two interventions that
+softened a step input — a slew limiter on the command, and ramping into the
+rest pose — each cut the step and each made the STALLS three to four times
+worse, because the stalls are CONTACT stalls: delaying the arm's arrival
+lengthens the window it spends pressed on the bin. Seconds at the clamp is what
+kills a servo, so both were rejected on their own measurement.
+
+**9. A loss computed on the same data that is broken cannot see the break.**
+A distillation harness stepped the physics by hand and never wrote
+`env.last_action`, so all 23 floats of `obs[55:78]` were exactly 0.0 in 104 000
+samples. The fit converged to **0.000228 rad²** — an 11.6x improvement, the best
+clone fidelity this robot has had — and the student stood **23/24** when driven
+with the slot still zeroed and **0/24** the moment it carried the real previous
+action, which is what the contract puts there. The loss was computed on the dead
+data too, so no number anywhere in training moved.
+→ *Diff the training data's per-slot variance against the deployed env's before
+blaming capacity or sample count.* `distill.dead_slots` raises on it now, with
+the slots that are flat on purpose declared by the caller. This is item 2's
+class, one layer deeper: there, a dead slot read as a legitimate zero; here, the
+OBJECTIVE was blind to it, which no amount of staring at the loss curve fixes.
+
+**10. A metric the policy can improve by stopping.** `ep_rew` climbed 216 → 2942
+and `ep_len` 33 → 223 across a 2 M-step fine-tune, which reads as textbook
+recovery. It was the policy learning to lie on the floor: the `track` reward
+priced JOINTS ONLY, so a fallen robot commanded `DEFAULT_POSE` — action 0, what
+an untrained network emits — straightens its legs, matches a STANDING reference
+joint for joint, and scored a perfect **10.0 of 10.0**. And because the fall cut
+is armed by `_stood`, a policy that never stands is never cut, so it banked the
+full episode: **2775 a episode against the riser's 788**. Standing was the only
+way to lose the rest of your episode.
+→ *Price the do-nothing policy before reading any training curve.* One
+zero-action rollout gives the number every curve has to beat; if it wins, the
+curve is measuring the economy and not the learning. And **check which outcomes
+your termination is asymmetric about** — a cut armed by success pays failure in
+episode length. (Both halves of this were already in this file: "ep_rew is a
+SUM" and the `_stood` arming rationale in `AsimovGetupEnv.step`. They were
+written down and still not applied, which is why they are repeated here as a
+procedure rather than a fact.)
+
+**11. A byte-identical A/B means the HOOK is dead, not that the variable does
+not matter.** A per-env action clip was plumbed at 13.0 against the body's 4.0
+and the two arms came out byte-identical. That was correctly called a dead hook
+and then incorrectly written up as "the clip is not the cause". It had never
+been applied: `walk_env.step` still clipped at `self.robot.action_clip`, and the
+gym action space is a THIRD site that SB3 clips to before `step` ever runs. The
+teacher being cloned exceeds 4.0 on 15.5 % of its frames.
+→ *Grep every site the variable is supposed to reach before concluding anything
+about the variable.* A knob with N enforcement points is N chances to be a
+no-op, and "this knob is dead" and "this variable has no effect" are different
+findings — only the first was measured.
+
+**12. A knob nothing reads trains a different experiment under the right
+name.** Three runs were launched with `env={"..._ASIMOV_GETUP_TOL": "0.90"}`.
+The real name has `TRACK_` in it, so all three trained at the recipe's default
+0.25 while being described, in writing, as 0.90 runs. `run.json` was the only
+place it showed.
+→ */teach refuses an unknown `MICRODUCK_*` key now and names the nearest real
+one.* For anything outside that path, read the knob back off `run.json` before
+describing a run — which is the whole reason `train_env_kwargs` exists.
+
+**13. A marginal median against a paired difference.** A 4 M-step continuation
+moved the median unbroken stand 5.15 → 6.67 s, which looks decisive. Paired on
+the SAME 72 episodes it was 9-vs-5 discordant pairs, exact two-sided
+**p = 0.424**, difference **+0.22 ± 0.66 s**. The distribution is bimodal, so a
+few episodes crossing the 8 s line moved the median a long way without moving
+the mean at all.
+→ *When both arms see the same episodes, compare them paired.* Marginal
+summaries of a bimodal outcome will disagree with the paired test, and the
+paired test is the one that counts. See also "How much can the benchmark
+actually resolve?" — at 72 episodes this eval cannot see under ~15 points, so
+"no difference" meant "no difference this instrument can resolve".
+
+**14. Evaluating under the curriculum's own cuts — and the diagnostic print
+itself.** Scoring a get-up while honouring the training env's terminations gave
+**12/24**; the same rollouts scored at the buzzer gave **23/24**. A cut fired in
+24 of 24 episodes at a median of step 352, mid-rise — `track_err` and the stall
+deadline are curriculum devices that do not exist on a robot. Separately, a
+first ablation changed three things at once (the dead slot, a 0/1-step action
+delay drawn per episode, and the terminations) and had to be redone as a clean
+2x2 before any of them could be attributed. And the claim "the demonstration is
+only 0.60 s long" — which nearly condemned the reference as truncated — came
+from printing `len(clip[0])`, the 30 qpos COLUMNS; the clips are 137-172 frames.
+→ *Score at the horizon the deliverable is defined at, with only the
+deployment's own cuts.* Change one thing per arm, and treat a diagnostic print
+as an instrument that needs checking like any other — it was my own output, not
+the code, that was wrong.
+
+**15. Scoring a policy on the distribution its TEACHER visits, and calling it
+the task.** This is the biggest one, because it was the session's headline. A
+get-up distilled from `openhorizon-labs/asimov1-getup-safefall` and fine-tuned
+scored **66/72 rise, 40/72 up at 8 s** and was written up as the task solved.
+Those 72 episodes were 24 fallen starts **harvested from the demonstration it
+was cloned from** — the states its own teacher's motion passes through. Driven
+through the FLOOR get-up instead, the same ONNX scores **17/36 rose, 8/36 up**,
+and the from-scratch chain that had been called a failure at 4/36 scores
+**20/36 rose, 4/36 up** on the same episodes: an 11-point gap under a 23-point
+resolution, which is a tie. Both beat zero action (0/36 rose, peak 0.134 m), so
+both rises are real and neither STAND is solved. Nothing was wrong with either
+measurement; they were measurements of two different tasks, compared as if they
+were one. The same fault in the verifier itself: guard 6 priced the do-nothing
+policy in the env a run RECORDED, and never on the floor-only deliverable it
+printed underneath — so in the training env (`start_rung='mix'`, which can
+begin an episode already on a plateau) doing nothing "rose" **13/36**, and a
+reader pairing the deliverable's 20/36 against that number would have concluded
+the rise was worth almost nothing.
+→ *Name the start distribution in every claim, and score the candidates through
+ONE env.* A number is only comparable to another number drawn from the same
+episodes. When a policy's evaluation set was built from its own teacher, it is
+measuring imitation, not the task. (And when the guard that would have caught
+this was finally added, it compared a gap in percentage POINTS against `_mde`'s
+PROPORTION — `56 < 0.23`, false for every possible gap including zero. It
+printed "resolution 0" and passed, which is exactly what a working guard looks
+like. **Both sides of a resolution comparison must be in the same units**, and
+a new guard gets planted against before it is believed.)
+
+**16. One trainer exported and the other did not, so half the bodies were
+invisible in the lab.** The palette lists a run only
+`if (run / "policy.onnx").exists()`. `train_behavior.py` (the duck tricks) has
+always ended with `export(out, out / "policy.onnx")`. `train.py` — the path
+every G1, MOSS, MARS and Asimov task takes — ended with
+`print("export with: uv run export-walk …")` and no export. So one trainer's
+runs appeared and the other's did not, and reaching one of the invisible ones
+meant guessing a directory name you had no way to see. Measured 2026-10-06,
+runs with a checkpoint and no export: **g1 52 of 91, moss 73 of 164**, every
+stage but the last of the Asimov get-up chains, and **0 of the duck tricks** —
+a family of 30 Asimov runs read as "5 runs", and the from-scratch get-up chain
+whose entire purpose was to be watched could not be put on the stage at all.
+
+That is a measurement fault and not only a UX one: **"what have we already
+tried?" was being answered off a 69 % sample** by a list that gave no sign it
+was filtering. Jonathan found it, not me, and the report was "how come these
+training runs didn't automatically show up in the list". What hid it from me
+for a whole session is that I only ever tested the DUCK path, which
+self-exports — the end-to-end run I used as proof did not touch the broken
+code at all.
+→ *When one of two siblings does something, ask why the other does not, and
+test BOTH.* A test on either trainer alone passes here. `train.py` now exports
+on a clean finish, guarded so a contract refusal cannot throw away finished
+training; `viz_server.start_export` also exports every stage as it finishes,
+off the sim loop, which covers the salvage path where the process dies AFTER
+writing its artefacts (the case that cost a 2.7 M-step chain). A chain exports
+per STAGE because `--pick` names the stage worth using, and on the G1 kick
+chain that was stage 3 of 4. `scripts/export_missing.py --match <name> | --all`
+backfills; two `hist5` runs were correctly refused, having trained at 390 obs
+(78 x 5 frames) outside the contract.
+
+**17. The per-checkpoint scorer had been dead for days, so every stage was
+judged on its last checkpoint alone.** `scripts/verify_run.py` exists to score
+EVERY checkpoint of a run against a priced zero-action floor — which is how a
+chain finds out that stage 3 of 4 was the good one (`--pick`). It raised
+`NameError: name '_R' is not defined` on every invocation: a module alias used
+in two scorer bodies and imported in neither. It ran as a stage of
+`scripts/watch_training.py`, printed its traceback into a log nobody re-read,
+and the acceptance script that ran AFTER it still printed a verdict — so the
+output always ended in a number and always looked complete.
+→ *A multi-stage report must fail the whole report, or print `SCORER DID NOT
+RUN` where the numbers would have been.* A traceback followed by a verdict
+reads as a verdict.
+
+**18. The policy was scored with its own TRAINING terminal still armed.**
+`handoff_pay` ends the episode the instant the robot reaches a handoff-ready
+state — correct in training, where the point is to pay for arriving there.
+Left in the EVAL env it cut `ep_len` from 400 to **110**, and the acceptance
+gate's 4-second shove then landed in only **4 of 24** episodes instead of 20.
+The run looked worse than its parent on recovery because three quarters of the
+recovery test never happened.
+→ *Score at the horizon the deliverable is defined at, with only the
+deployment's own cuts.* `getup_acceptance.py` now pops `handoff_pay` out of
+`replay_kwargs` explicitly, and names the reason in a comment, because the
+next training-only terminal will look just as innocent.
+
+**19. A gate compared a REWARD to an ANGLE and called the result radians.**
+The acceptance clause `jam_rad <= 0.010` was reading `_limit_charge()`, which
+is the per-step *charge* — joint excess multiplied by `limit_cost`, i.e. 50.
+Everything it judged was off by whatever weight that run happened to train
+with, so the same posture passed or failed depending on a knob that has
+nothing to do with posture.
+→ *A threshold in physical units must be fed a quantity in physical units, and
+the unit is worth asserting in the name AND the code.* If a scorer reaches into
+a reward function, it is measuring the economy, not the robot.
+
+**The habit that catches all of it: plant the regression.** Every test added
+that day was run against a deliberately broken version first — the axis
+coverage test against a front camera reporting nothing (0% at rung 2), the
+geometry test against a jaw sliding vertically (yaw span 164.7 -> 0.0 deg). Two
+earlier tests in this repo passed against their own planted breakage and were
+rewritten. A test not yet seen to fail is a comment.
+
+**...and run the UNPLANTED copy as a control.** Planting into a `PYTHONPATH`
+package copy (the discipline for A/Bing a shared checkout) moves
+`__file__`, and `robots/moss.CACHE_DIR` is derived from it — so on 2026-09-29
+one test failed in all four planted copies and was nearly credited with
+catching all four plants, when it was failing on a missing asset cache in any
+copy at all. The control ran green only with `MICRODUCK_MOSS_DIR` pointed back
+at the real checkout. *A plant proves a test bites only if the same copy,
+unplanted, is green.*
+
+### The stage must show the physics the TRAINER is running
+
+The lab builds its preview envs **in its own process** (`lab/robots.slot_env`,
+`viz_server.Duck._make_env`), while the trainer is a **subprocess** that
+imports the env fresh at launch. Change an env or robot module and the two
+disagree immediately: the trainer runs your new code and the stage keeps
+previewing whatever the lab imported when it started. Nothing warns you, and
+the person watching is shown a robot obeying different physics from the one
+being trained — which is worse than showing them nothing, because it looks
+authoritative.
+
+Measured on 2026-09-25: the `:8788` listener had been up since **Sep 15**, ten
+days, across a session that had changed `robots/moss_env.py` repeatedly. The
+attitude slots the trainer had just started filling from two cameras were
+still dead in the preview.
+
+**So: touching anything under `robots/`, `behaviors/`, `world/` or `brain/`
+means restart the backend BEFORE you POST** — and restart it while the lab is
+idle, because the guard refuses once a trainer is live and the trainer is the
+lab's own child process (restarting later kills the run).
+
+```bash
+lsof -ti :8788 | head -1 | xargs -I{} ps -o lstart= -p {}   # how stale is it?
+```
+
+If that start time predates your edit, the stage is lying. Restart, then POST.
+
+### "Has the trainer finished?" — ask the lab, never the process table
+
+```bash
+curl -s localhost:8788/teach/status      # {"running": bool, "status": ..., "job": {...}}
+```
+
+`GET /teach/status` is the authoritative answer, because the lab owns the
+subprocess (`TrainingJob._poll` reads `proc.poll()`). A finished `train-*` run
+also closes `progress.jsonl` with a terminal `{"done": true}` line, which
+answers the same question from the artifact alone with no server running.
+
+**Do not `pgrep` for it.** Measured on this machine, both obvious patterns are
+wrong in the same silent direction — they report a trainer forever, so a wait
+loop never ends:
+
+| pattern | what it ALSO matches |
+|---|---|
+| `pgrep -f "microduck_local.train "` | the shell running the pgrep — its own command line contains the pattern |
+| `pgrep -f "Python.*microduck_local"` | **duck-lab itself**, whose venv path is `…/microduck_local/.venv/bin/duck-lab` |
+
+This is the general rule from "Verify filters against the complement" applied
+to processes: check what a filter MATCHES THAT IT SHOULD NOT, not just that it
+finds the thing you had in mind. A wait loop that cannot terminate looks
+exactly like a slow training run, which is why this cost a session's worth of
+confusion before anyone noticed.
+
+```bash
+# correct: poll the owner
+until [ "$(curl -s localhost:8788/teach/status \
+           | python3 -c 'import json,sys;print(json.load(sys.stdin)["running"])')" = "False" ]
+do sleep 30; done
+```
+
+**And `running: True` does not mean it is TRAINING.** The lab owns the
+subprocess, so it answers truthfully about the process — not about progress.
+On 2026-10-10 a run sat at **0 of 3,000,000 steps for 16 minutes** reporting
+`running: True`, because the env constructed fine and `step` raised on its
+first call in every episode (a per-episode baseline left at `None`, and
+`getattr(self, "_prev", 0.0)` returns `None` when the attribute EXISTS and is
+`None`). The vec env swallowed it into an endless reset loop; nothing was
+written to `progress.jsonl` at all.
+→ *Require `steps` to be INCREASING, not merely `running`.* `job.steps` is in
+the same payload, and a job that has not moved in two minutes is dead no
+matter what `running` says:
+
+```bash
+# is it ALIVE, or merely running?
+S=$(curl -s localhost:8788/teach/status | python3 -c 'import json,sys;print((json.load(sys.stdin).get("job") or {}).get("steps") or 0)')
+sleep 120
+T=$(curl -s localhost:8788/teach/status | python3 -c 'import json,sys;print((json.load(sys.stdin).get("job") or {}).get("steps") or 0)')
+[ "$T" -gt "$S" ] || echo "STALLED at $S — read runs/<name>/train.log"
+```
+
+The CLI trainers are for BATTERIES and A/Bs — paired-seed comparisons, sweeps,
+anything whose output is a number rather than a behaviour. Use
+`MICRODUCK_RUNS_DIR` for those so scratch runs stay out of the palette. If a
+task has no recipe yet, add one (`behaviors/`, and `Behavior.trainer` for a
+non-duck body) rather than reaching for the CLI: the recipe is what makes it
+watchable, teachable and re-runnable by the person who asked.
+
+This has been got wrong repeatedly — four CLI runs in one sitting before the
+user asked, a second time, why they could not see any of it.
+
+## Every run is a record: name it, describe it, file it
+
+A board of 49 runs called `p-batch-s14`, `p-de-s11`, `z1` and `mix` could
+not be read a day after it was made. A name that encodes the knob still
+says nothing about the question or the answer, and `z1`/`z2` had no note
+anywhere — identical recipes on the same seeds was all their `brain.json`
+could say. So three fields ride in `brain.json` beside the recipe:
+
+* **`title`** — the human name the `/train` page shows in place of the run
+  name: `"Capacity sweep: 256-256"`, `"Follower v4 — the pick"`. The run
+  NAME is an identifier (`--init-from`, `learned:<name>`, `select-brain`,
+  the directory) and never changes; the title is what people read.
+* **`description`** — one or two sentences: what it tests, against what,
+  and — once known — **what it found, with the interval**: `"+0.000 paired,
+  95% −0.012…+0.012 — neutral, shipped on"`. Write the finding back in when
+  the experiment resolves; this is where the next person learns whether a
+  run was worth making.
+* **`group`** — the use case it files under, one of `describe-brain --help`'s
+  keys (`shipped-followers`, `trainer-ab`, `paired-sweeps`, `capacity`, …).
+  The `/train` cards and the `/sim` brain menu list by it. A group is the
+  QUESTION a set of runs answers, not the knob they turned.
+
+Set them at launch — `train-brain --title ... --description ... --group ...`
+warns when the title is missing — or after, with
+`describe-brain <run> --title ... --description ... --group ...`. A family's
+seeds share a title (`p-n256-s31..36` are one experiment); the seed is
+already in the name. Never launch a sweep with bare codes: ten seconds per
+launch against an hour of forensic annotation after the fact.
+
+### A WALK or TASK run says it in `record.json` — and the chain names its pick
+
+`brain.json` is the navigation brains'. Everything trained by `train-walk` /
+`train.py` (every duck walker, every G1 task) carries `runs/<name>/record.json`
+instead — same idea, smaller file, and the lab's POLICY PALETTE is what reads
+it: `title` on the chip, `note` in its tooltip, `pick` on the one stage worth
+using. `train.py` writes the facts automatically (task, body, clip, warm-start
+parent, curriculum rung); `describe-run` writes the rest.
+
+**`pick` is the field that matters, and only a measurement may set it.** A
+curriculum chain's `▶` button and its `⤓` download used to hand over the FINAL
+stage, on the assumption that the last stage carries the whole trick. That is
+false whenever a ladder steps one rung too far: in the G1 kick chain the final
+stage over-shot the clip by half and survived 3 seeds in 8, while the stage
+before it held 8 in 8 — and the palette pointed at the wrong one, with nothing
+on screen to tell them apart. The pick is what a measured stage looks like from
+the outside; setting it clears the flag on its siblings, because two picks is
+the same "which do I use?" question it exists to end.
+
+```bash
+uv run python scripts/eval_imitate.py runs/<run>/policy.onnx <clip> --seeds 8 --record --pick
+uv run describe-run <run> --title "Front kick (G1)" --note "8/8 hold 20 s, apex 0.62 m" --pick
+uv run describe-run <old-run> --backfill      # title/description from its own run.json
+```
+
+**Where a number is quoted decides whether it is read.** The kick chain's
+measurements existed in a chat log and in `docs/roadmap.md` the whole time; the
+person looking at the palette saw five hashes. A finding that never reaches the
+artifact has not been reported — write it into the record as well as the doc.
+
+## How much can the benchmark actually resolve? (read before any A/B)
+
+Every rule below exists because it was broken on 2026-09-03 and cost a day
+of wrong conclusions. Two results were published from four-seed batteries
+and later reversed; several "measured off" verdicts turned out to be noise.
+
+**And it was broken again on 2026-10-10, across ELEVEN comparisons, by a gate
+that looked rigorous.** `scripts/getup_acceptance.py` scores 24 paired
+episodes and prints seven pass/fail clauses — which reads as a decision
+procedure, so eleven runs were judged "beats s11" or "fails to beat s11" on
+it. An exact McNemar needs **6 discordant pairs all in one direction** to
+reach p<=0.05; 24 episodes produced **4** (split 1-3, p = 0.625). Power to
+detect the 20/24-vs-22/24 difference actually being asked about: **0.03**.
+200 paired episodes gives 0.80.
+
+| paired episodes | power at this effect size |
+|---|---|
+| 24 (the default) | 0.03 |
+| 48 | 0.18 |
+| 96 | 0.43 |
+| 200 | 0.80 |
+
+So a whole day of "this helped" / "this did nothing" was read off an
+instrument blind to the effect, and nothing in its output said so. **Before
+a pass/fail gate is allowed to settle a COMPARISON, compute the smallest
+difference it can see** — the gate now prints how many discordant pairs its
+episode count would need, and takes `--episodes=N`. A gate that answers
+"does this policy meet the bar" is not automatically a gate that answers "is
+this policy better than that one", and the second question costs roughly an
+order of magnitude more episodes than the first.
+
+1. **Count the EVENTS, not the runs.** An 8-seed x 300 s 1v1 battery holds
+   ~50-130 kicks but only ~20 goals and 3-8 FALLS. The same brain measured
+   twice gave 3 falls and 6 - a chance split (p = 0.5). Quote a difference
+   with its event totals or do not quote it.
+2. **Know what your metric costs.** Measured, 16 seeds an arm: to resolve a
+   25% shift at p<0.05 / 80% power you need **goals 146 seeds, falls 376,
+   kicks 62, ballAdvance 43, possession 9**. If you are about to decide
+   something on goals at 8 seeds, you are about to decide it on nothing.
+   `eval-pitch` prints `ballAdvance` (the discriminator) and `possession`
+   (the cheap screen); goals stay reported and are not the judge.
+3. **A null needs its MDE, or it is not a null — it is "no result".** This
+   is the rule that cost the most: a whole run of soccer knobs was written up
+   as "measured off" on p-values alone, from batteries that could never have
+   seen the effect being denied. At the 24 seeds these run, the minimum
+   detectable effect is **28% of baseline on kicks, 33% on falls, 19% on ball
+   advance, 48% on goals** — so a real 10% improvement is invisible BY
+   CONSTRUCTION and comes out as a null. The MDE was on screen the whole
+   time: it is the 95% half-width, which the table always printed and nobody
+   read as one (a difference is significant exactly when it exceeds it).
+   `compare_pitch.py` now prints it as a percentage of baseline and calls a
+   non-significant row `null` only when the MDE is tight enough to mean it;
+   otherwise it prints `NO RESULT` and the seeds that would settle it. Never
+   write "measured off" against a `NO RESULT`.
+
+   **Turning a null into a positive claim, and the trap in it.** A rule that
+   only changes outcomes when it fires moves a whole-match metric by about
+   (firing rate) x (per-firing effect), so `required per-firing effect =
+   MDE / firing rate` — which reads as "this arm does not produce more than
+   X% on the ticks it fires". **That holds for the ARM measured, not for the
+   knob.** Measured on `board_margin` at 15 cm: feasible fractions 95.2% and
+   52.8%, total effects +2.50 and +3.04 points, so per-acting went +2.63 →
+   +5.76 — rising 2.19x as the fraction FELL, because a bigger clearance puts
+   the kick spot further off the wall and a further spot is a better one. Where
+   a knob's value changes both how often it acts and how well, both terms move
+   and a null at one value bounds nothing at another. A registered prediction
+   of 1.80:1 came back 0.82:1 on exactly this.
+
+   **`compare_pitch` prints NINE metrics — pick the primary before you look.**
+   If nothing is real, the chance at least one row comes back p < 0.05 is
+   **37%**; three arms is 27 reads. So name the primary metric, its threshold
+   and its direction in advance, Bonferroni over the contrasts, and quote
+   everything else as exploratory with the read count attached. Pick it from
+   what can actually resolve (possession 10%, spread 9%, depth 5% at 24 seeds —
+   not kicks at 28%), and check the metric is structurally capable of moving:
+   in `eval-pitch` BOTH teams get the knob, so a share-shaped metric cancels by
+   construction and its null was never going to be anything else.
+
+   **And the correction is a FORECAST, not a tax — this is the measured part.**
+   A camera study read nine metrics across three arms with nothing named in
+   advance. Applying the correction afterwards sorted its rows into two it said
+   to trust and two not to lean on. A confirmatory block on fresh seeds, with
+   the primary registered before launch, reproduced *exactly that split*:
+
+       ballAdvance   -0.377 -> -0.356      the correction said trust it
+       kicks         -41%   -> -42%        the correction said trust it
+       crowd     p 0.039 -> p 0.341        it said do not lean on this
+       falls     8->1     -> 4->3          it said do not lean on this
+
+   The two flagged rows evaporated and the two strong ones came back within a
+   few percent on independent seeds. The correction did not merely counsel
+   caution — **it predicted which findings would survive replication**, which is
+   the only evidence that it is doing work rather than making you timid.
+
+   **A falsifier that scores a refutation and a discovery identically is badly
+   built.** A registered rule read "~99% means the mechanism holds, ~60% means
+   it does not". But ~60% was two opposite worlds: the surviving cases sitting
+   *beyond* the gate would mean it was failing to act (a refutation), and the
+   same 60% with them sitting *inside* it would mean the duck had waited until
+   its plan was no longer stale — the mechanism wrong and the knob better than
+   anyone had described. The original rule would have filed the second as
+   "unsupported" and stopped. **Before registering a threshold, ask what else
+   could produce the number you are about to treat as a refutation** — and if
+   an interesting outcome and a boring one land on the same side of it, the
+   rule needs a second dimension, not a tighter cut. (Here: the fraction of
+   surviving cases inside the gate, which separated them at 94.4% against 0.7%.)
+
+   **The constructive form: register a quantity your hypotheses DISAGREE on,
+   not one your hypothesis predicts.** The rule above failed because the
+   `None` fraction was something the favoured mechanism predicted — and so did
+   its rival, which is why one number could not tell them apart. And the
+   deeper caution: that registered prediction came back at 97.9% against ~99%
+   and the mechanism behind it was still wrong (the gate *replaces* swings
+   rather than declining them; both models give the same number).
+   **Holding to a percentage point is not evidence that the model behind the
+   number was correct.** What exposed the real mechanism was a *distribution*
+   asked for as an extra — the true `|ahead|` of the surviving swings, which
+   sat on the close mode at 0.111 against 0.108 with the far mode gone. So:
+   register the number, and ask for a shape that would look different under a
+   rival.
+
+   **And a registration that names only the outcome its author expects cannot
+   report a world where more than one mechanism is live.** Two registrations
+   were made on the same number — "the crop is blinder everywhere" (expect a
+   high blind fraction) and "the crop's surviving swings are the ones that kept
+   sight" (expect a low one). They are not rivals: **both can be true at once**,
+   and any middling value would have let each author claim the number landed
+   nearer theirs. The fix is to register a **pair** rather than a verdict —
+   here, degradation `(0.636 − (1−f)·0.92)/f` and selection `(0.979 − f)`,
+   reported together and neither picked. Same family as the falsifier point
+   above, one level along: there the rule could not tell a refutation from a
+   discovery; here it could not describe a composite. Both registrations looked
+   complete on their own, which is what makes this the subtler of the two.
+
+   **MDE is per-METRIC, not per-battery — so never say a battery "found
+   nothing".** One 24-seed `eval-pitch` run settled `board_margin` on
+   possession at an MDE of **5% of baseline** (a real null, tight enough to
+   mean it) while the *same seeds, same runs* gave an MDE of **18% on kicks** —
+   wide enough that a boards-confined effect of exactly the size the gym
+   measured would have been invisible in it. Same battery, decisive about one
+   question and blind to another. Quote the metric's MDE, never the battery's.
+
+   What does extrapolate is the **precondition** population — the ceiling no
+   value can raise. `contest_margin` fires on 0.07% of ticks at 0.15, but its
+   precondition (an opponent inside `duck_touch` with the ball visible) is
+   0.41% at *any* margin, and 19% ÷ 0.0041 needs a 4634% per-firing effect. So
+   ask: **does the knob's value set its own population?** `board_margin` does
+   (0.25 acts on 39% of a boards draw, 0.10 on 95%) and was rescuable by
+   re-valuing — that is what turned it from a null into 1.46-1.71x.
+   `contest_margin` cannot, at any value, and stays dead.
+
+4. **`ballProgress` is not quotable.** Its MDE has never once been under
+   100% of baseline on a real battery; the median seed budget for a 10%
+   change is ~21,000. It is printed for shape only. Differences in it have
+   been quoted in this repo and none of them meant anything.
+
+5. **Match the instrument to the event you are studying.** Measured cost per
+   kick event: the 3v3 pitch is **~15 CPU-seconds**, `scripts/kick_gym.py`
+   is **~0.8** — about **19x** cheaper, because a gym episode is one
+   placement and one swing while a pitch run is six bodies and ~85% dead
+   ball. Anything about the kick itself belongs in the gym; spend the pitch
+   only on what genuinely needs a team. And before spending either, measure
+   how often your knob's condition even fires: a rule that triggers on 1.3%
+   of the run cannot move a whole-match average, whatever it does when it
+   fires (that measurement is what closed item 12h's ball-memory arm).
+
+6. **Before believing a null, check the thing you measured COULD have moved.**
+   Three failures in this repo share one shape — a measurement that was never
+   able to produce the answer it then reported, in the language of a result:
+   - **A gated knob.** `contest_margin=0.15` ran a 16-seed contested gym and
+     reproduced the baseline episode for episode; the rule is gated on
+     `use_color`, which ships `False`. `brain/knob_gates.py` warns before the
+     battery, `kick_gym.is_identical` catches it after.
+   - **A shadowed knob.** `gaze_bearing_max` was a live knob with a hard-coded
+     `0.6` in the gate it names. No static analysis sees that; only
+     `is_identical` does.
+   - **The wrong subject.** A post-clamp measured as a no-op — against the
+     STRIKER, whose post was already clear. The DEFENDER's post lands four
+     centimetres inside the board. The knob was right and the subject was not.
+   - **A probe that forgets its own gate** reports 0% and reads as a profound
+     finding. `scripts/probe_contest.py` refuses to present zero firings as a
+     result for exactly this reason, and two tests hold its gate above its
+     brain imports.
+
+   The cheap general defence is a **positive control**: show the measurement
+   producing a NON-zero on something you already believe, before you quote a
+   zero. Rule 0's "a knob that changes nothing is broken, not null" is this
+   rule for knobs; this is it for probes, subjects and populations too.
+
+3. **Confirm on seeds the effect was NOT found on.** A "confirmation" that
+   re-uses the discovery seeds is not one. A poacher supporter scored 10
+   goals against 3 over four seeds and 21 against 12 over twelve - the
+   twelve CONTAINED the four - then reversed on twelve fresh ones, 13
+   against 19, for 34 against 31 over all 24 (p = 0.80). `--seed0` exists
+   so a battery extends onto fresh seeds instead of re-running the old ones.
+4. **A paired reading is free, but here it buys nothing — do not budget for
+   it.** Both arms run the same seed layouts, so report per-seed wins/losses
+   alongside the totals; pairing can never be worse. But it is not the power
+   this section long implied. Measured across all thirteen A/B batteries on
+   disk (`scripts/audit_power.py`), the median between-arm correlation is
+   **r = 0.05** and the variance reduction is **1.03x**. The sim diverges
+   within seconds of any knob that actually fires, so by 300 s the arms are
+   effectively independent runs and the shared seed cancels nothing. The one
+   battery where pairing paid (`t9 hunt`, r = 0.6) is the one whose knob
+   barely fired — a high pairing gain measures how little your arm perturbed
+   the run, not how good your design is. `compare_pitch.py` prints the
+   observed gain per metric; when it reads ~1.0, the seeds were decorative.
+5. **Ask what would inflate your metric.** `ballAdvance` keeps only the
+   forward part of the ball's motion, so anything that makes the ball move
+   MORE scores higher without moving it anywhere: the handover fix raised
+   it 2.9 sigma while signed `ballProgress` stayed flat (0.0 sigma). Read
+   advance and signed progress together, and for any metric ask first which
+   cheap behaviour maximises it.
+6. **A ratio whose numerator is flat is its denominator, upside down.**
+   "Advance per kick" was read here as kick QUALITY and it is not one.
+   Three line-up arms whose kick counts differ 2.6x (185, 72, 83 over the
+   same 24 seeds) have statistically identical total advance (0.400, 0.360,
+   0.342 m/min, every pairwise p > 0.17) — so the ratio moved 0.052 ->
+   0.120 -> 0.099 purely because the denominator fell. Measured DIRECTLY
+   (ball travel in the 2 s after each swing) the arms with the flattering
+   ratio kicked the ball LESS far: 17.7 +/- 3.9 cm against 14.4 +/- 3.4 and
+   13.6 +/- 3.0. Before quoting a per-X figure, test the numerator on its
+   own; if it does not move, you are reporting 1/X with extra steps, and it
+   will point whichever way costs you the most to believe.
+7. **A downstream constant may have absorbed the bias you are about to
+   fix. Fix them together or the fix measures as a regression.**
+   `brain/tidy.py`'s `stale_fix` places a detection from the pose the duck
+   HAD when the frame was taken instead of the pose it has now. It is
+   unambiguously correct and it works: the toy's placement error drops from
+   5.4 cm to 3.7 cm (medians, 4 seeds). It also lost **0.38 toys
+   (p = 0.031)**, with grasp success falling 88% -> 76%.
+
+   The diagnostic that explained it measured the TRUE duck-to-toy distance
+   at `settle`, where the beak has to reach: 8.7 cm with the bias, 10.5 cm
+   without it. The bias put the toy slightly AHEAD along the direction of
+   travel, so the duck walked past its own estimate and arrived at 8.7 cm —
+   which is `reach_ahead + reach_pad` = 8.8 cm, exactly where the grasp
+   wants it. The stop pad had been fitted, by hand, against the biased
+   estimate. Remove the bias and the duck stops honestly, 1.7 cm short, and
+   fumbles.
+
+   Correcting the pad by the 1.8 cm the bias was worth recovers it —
+   **+0.44 toys (p = 0.026)** with grasp at 93% and attempts per pick
+   1.15 -> 1.08. So the fix was right, the measurement was right, and the
+   conclusion "the fix hurts" would have been wrong.
+
+   The general shape: **any hand-fitted constant downstream of a biased
+   estimate has absorbed some of that bias**, because it was tuned to make
+   the system work WITH the bias present. Fixing the estimate alone moves
+   the system off the operating point the constant encodes. So when you
+   correct a systematic error, find the constants fitted against it and
+   sweep them in the same battery — a 2x2, not two separate arms. And run
+   the control cell (the corrected constant WITHOUT the fix): if that also
+   improves, the constant was simply mistuned and the fix is not what
+   earned it.
+
+   Corollary for reading results: a correct change that measures as a
+   regression is evidence about the SYSTEM, not only about the change. Ask
+   what was tuned around the thing you just fixed before you file it as a
+   null.
+7. **"Measured off" usually means "not shown to help".** Say which one you
+   mean. Several knobs in `ChaseParams` ship off on differences that never
+   cleared the noise; re-screening them with `possession` is cheap and at
+   least one of those verdicts is probably wrong.
+8. **A battery must survive the machine.** Use `--out FILE --tag TAG`:
+   every seed is appended as it lands and a re-run of the same command
+   skips what is already there. A cloud container reclaimed mid-run cost
+   about ninety minutes of 3v3 twice before the benchmarks streamed. The
+   tag is refused if it disagrees, so two variants can never be stitched
+   into one comparison.
+
+9. **Count the events, not the runs — the SAME measurement can be cheap or
+   hopeless depending on which you pick.** Measured on the soccer benchmark
+   (24 seeds × 300 s of 2v2, `docs/roadmap.md` Track 4.1.5): `kicksBack` as
+   a per-run mean has a CV of 0.78 and needs ~151 seeds to resolve a 25%
+   shift. The identical quantity as a PROPORTION of the arm's kick events —
+   90 of 183 — is a binomial with 183 events behind it, and the aim-rule
+   change resolved at p = 0.011 on 24 seeds. Two orders of magnitude of
+   cost, from nothing but how the number was pooled. Before concluding a
+   metric is too noisy to judge with, ask whether it is really a rate over
+   runs or a fraction over events; if events, test the proportion.
+
+   The same table says which instrument to reach for at all: `depth` (CV
+   0.07, one seed), `possession` (0.18, 8) and `spread` (0.21, 11) resolve
+   a POSITIONAL change for the price of a coffee, while goals need 136 and
+   `ownGoals` — 19 events over 24 seeds — needs 347 and can never be the
+   judge of anything here. Report it; decide on something else.
+10. **A knob a battery sets must be shown to REACH the thing being
+    measured, on the roster being measured.** `brain_kwargs` handed any
+    roster with two ducks a side the bare `ChaseParams()` defaults, so every
+    knob set through `MICRODUCK_CHASE` was silently discarded in 2v2 and
+    3v3: both arms of such an A/B would have run the same brain and the seed
+    noise between them would have been reported as the effect. The comment
+    beside the line claimed the opposite. This is rule 0 of the next section
+    wearing team colours, and the check is the same one: reach into the
+    constructed object and read the value back off the thing that is
+    running — `assert brain.p.aim_mode == "clamp"` — not off a fresh
+    `ChaseParams()`, which will happily agree with you while the live brain
+    does something else.
+
+## Editing a file a running battery imports (write ATOMICALLY)
+
+Another session usually shares this checkout, and batteries run for tens of
+minutes. On 2026-09-09 an edit to `brain/controllers.py` killed both arms of
+somebody else's `kick_gym` run — 40 minutes of compute — with
+`TypeError: must be called with a dataclass type or instance` out of
+`ChaseParams.from_env`.
+
+**The mechanism was a torn read, not stale code.** `Path.write_text` truncates
+the file and then writes it. A worker that opened it inside that window got a
+prefix: `class ChaseParams` existed, `@dataclass` had not been applied yet. It
+reproduces once and then passes a minute later, which is the signature.
+
+**Two assumptions that made it feel safe, both false on this machine:**
+
+- macOS defaults to **spawn**, not fork, so every worker re-imports the module
+  from disk when it starts.
+- `ProcessPoolExecutor` starts workers **lazily** as tasks are submitted, not
+  all at pool creation. A battery running for minutes can start a fresh worker
+  — and re-read your file — at any moment.
+
+So there is no "the pool already imported it, therefore I am safe" window.
+
+**The fix is structural, and this repo already does it one module over.**
+`contract.py:161-163` writes the generated ball scene through a temp file and
+`os.replace`, with the comment *"atomic: a worker never reads a half-written
+scene"* — it got that in a code review the same morning, for this exact
+failure with vec-env workers. So this is not a new commandment, it is a rule
+the codebase applies in one place and needs everywhere. Temp file in the same
+directory, then `os.replace`, which is atomic — a spawning worker opens either
+the whole old file or the whole new one, never a prefix:
+
+```python
+fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+with os.fdopen(fd, "w") as fh:
+    fh.write(text)
+os.replace(tmp, path)
+```
+
+This beats coordination because it does not depend on anyone remembering.
+
+**But atomicity fixes the TORN read, not the SPLIT one.** Workers that start
+either side of an `os.replace` load two different *whole* versions, and the
+battery is then measuring two programs and averaging them. Nothing in the
+output says so. That is what the process check is for, and it is why it stays
+after the writes are atomic — **do not delete it as redundant.** Before
+touching `brain/` or `world/`, check what is running —
+
+```bash
+pgrep -fl python | grep -E '^[0-9]+ .*(kick_gym|eval[-_](pitch|striker|brain|tidy)|train[-_](walk|brain|behavior)|probe_|duck-lab)'
+```
+
+**The hyphens are load-bearing too, and the first version of this line was
+wrong.** The console scripts are `eval-pitch`, `eval-striker`, `train-walk` —
+hyphens — so a pattern written `eval_pitch` never matches `.venv/bin/eval-pitch`
+and reports "nothing running" over a live battery. It was verified against two
+live `kick_gym` arms (which DO have an underscore) and passed, so the check was
+confirmed on the one case that could not fail it. Measured later with both kinds
+running: the underscore-only form found 2 of 5 processes. **A check verified
+only where it works is not verified** — the same defect as agreeing on a
+quantity that could not have differed. Include the long-running writers too
+(`train-*`, `duck-lab`): they import `brain/` and `world/` exactly as a battery
+does, and the user starts teach runs mid-session.
+
+(The rest is load-bearing as well, and two simpler forms do NOT work — verified
+against live `kick_gym` arms. `pgrep -f 'kick_gym|...'` matches the shell
+running the check, because `-f` matches whole command lines and the pattern is
+in your own argv; so does anchoring on `python`. The `[k]ick_gym` bracket trick
+does not save you either, because other shells in the session legitimately have
+`kick_gym` in their command lines. Restricting `pgrep` to python processes and
+then anchoring the grep on `^<pid> ` is what works: `-fl` prints multi-line
+command lines, and only the first line of each carries the PID, so the anchor
+drops the continuation lines that produce the phantom matches. The output is
+the drivers AND their spawned workers.
+
+**And do not count it with `grep -c`.** `pgrep -fl` prints a whole command line,
+and the watcher shells on this box embed newlines, so one process can print as
+many lines as it contains — `grep -c` counts lines, not processes. Measured with
+both kinds live: `grep -c` said 3 where the true count was 13. To count, drop
+`-l` and count PIDs:
+
+```bash
+pgrep -f 'kick_gym|eval-pitch|eval-striker|train-behavior|duck-lab' | wc -l
+```
+
+Use `-fl` to READ what is running and `-f | wc -l` to COUNT it. A zero from
+either is still a reliable "nothing matched", so the counting bug inflates or
+deflates a magnitude rather than manufacturing a false all-clear — that failure
+came from the *pattern*, above.)
+
+— and treat those modules as owned by whichever battery is live, not by a
+session. **The unit of ownership is the import graph, not the file.**
+
+### Before believing an EDIT, check the thing you changed is the thing you meant
+
+The companion to "before believing a null, check the thing you measured could
+have moved". Same defect, one on the measuring side and one on the writing
+side. Four instances in one day, all of which parsed, imported and passed
+`precommit.sh`:
+
+- An anchored edit landed on **`Follow.step` instead of `Chase.step`** —
+  identical signatures. That brain then raised `AttributeError` every tick.
+- Inserting a class above `class ChaseParams:` put it **between
+  `@dataclass(frozen=True)` and the class it decorates**. The new class became
+  the dataclass; `ChaseParams` silently lost all 164 fields.
+- A probe **re-entered** the method it measured and reported a 7.56% firing
+  rate that a direct sweep showed was zero.
+- A knob was measured against **the wrong subject** (the striker, whose post
+  was already clear) and reported as a no-op.
+
+The check that catches all four is embarrassingly cheap and needs no tooling:
+**construct the object and call the method.** `is_dataclass(X)` and
+`len(fields(X))` catch the second in one line; `Follow().step(...)` catches the
+first; a direct knob sweep catches the third and fourth. A parse-and-import
+gate proves the file is a program. It does not prove the program is the one
+you wrote.
+
+### Mark a number that a reconstruction produced, not a call
+
+A reconstruction and a measurement look identical once written down — that is
+the failure, not the reconstructing. Three instances in one evening, and in
+each the reader could not have told without being told:
+
+- A probe re-derived a clamped target by calling the method again, and reported
+  a 7.56% firing rate that a direct sweep showed was **zero**.
+- A truth table extended by rebuilding a spot calculation from the source got
+  one cell wrong (the foot selection ignored `rel` and the hysteresis). Real
+  calls to the same function were correct in the same message.
+- A dilution figure computed with correct arithmetic on a **guessed** constant
+  (a draw's lower bound taken as 0.055; the ball radius makes it 0.045) came
+  out 40.8% against a measured 39.2%.
+
+The third is the one to watch: real maths on an assumed input reads exactly
+like a measurement, and is the easiest to produce by accident.
+
+**The convention:** a bare number is one the real code path produced. Anything
+recomputed, re-derived, or rebuilt from reading the source is marked inline —
+`[reconstructed]`, `[assumed input]` — so a reader can weight it without having
+to ask. It costs a word and it removes the whole class, because the reader no
+longer has to trust that the writer noticed.
+
+**A third shape, at the labelling end: a real number whose PROSE says
+something other than what the expression computed.** A corner share was
+reported as "within 0.30 m of two boards"; the expression was
+`min(dx, dy) < 0.30 and max(dx, dy) - min(dx, dy) < 0.30` — "the nearer board
+is under 0.30 away and the two distances are within 0.30 **of each other**",
+which counts a ball 0.10 off one board and 0.35 off the other. 31.4% for the
+predicate written, 19.2% for the one described. The measurement was real, the
+code was real, and the sentence was about a different quantity. Neither rule
+above catches it: nothing was reconstructed and no input was guessed. **So
+state a predicate, do not paraphrase one** — quote the condition or write it
+out whenever a number counts things satisfying something. A paraphrase is a
+reconstruction of your own code, performed in prose, and it fails the same way.
+
+**A fourth shape, and the nastiest: an unstated SCENARIO — a systematically
+wrong input that agrees with the truth wherever the quantity does not depend
+on it.** One session drew from `make_pitch(per_side=2)` out of habit while the
+gym runs `gym_scenario()` (the 1v1 floor). Three feasibility fractions came out
+right anyway, because feasibility is pitch-invariant — it depends on the ball's
+gap from the NEAR board, not on where the others are. Only the corner share,
+a ratio of areas, is pitch-dependent, and only it disagreed: 16.3% against
+19.2%. Three correct numbers from a wrong setup, and exactly one detectable.
+
+**And near-invariance is worse than invariance.** The same wrong pitch shifted
+three other fractions too — 36.5 against 35.8, 96.0 against 95.2, 53.5 against
+52.8 — all under a point. The large error in the corner share was challenged
+and traced within one exchange; the identical error in the fractions sat inside
+what both parties read as agreement, and the wrong numbers were adopted. A
+quantity that is *nearly* invariant to a bad input produces agreement with a
+small residue, and a residue reads as noise.
+
+**The behavioural failure that let it through: scrutiny proportional to the
+SIZE of a disagreement rather than to whether the quantity could have
+differed.** One session challenged a five-sigma gap and deferred on three
+sub-point ones in the same message, from the same unexamined setup. Small
+disagreements between two setups are not noise — they are the same signal,
+attenuated. Ask what could have differed before deciding a gap is too small to
+chase.
+
+**Recency is not provenance.** Twice in one night each session corrected the
+other toward its own number and was wrong to. Having just run something makes
+it feel verified, so whoever ran it most recently argues hardest — the
+corrector has a fresh terminal, the correctee has a memory, and freshness reads
+as evidence. **The operational form: when correcting someone toward your own
+number, state your setup in the same message.** Both cases die instantly under
+it — `[on make_pitch(per_side=2)]` beside a fraction, or the predicate beside a
+count, and the other party spots it at once. Neither failure needed more care;
+both needed the setup in the same breath as the number.
+
+**And a peer conceding is not a measurement.** Deference from a competent peer
+is nearly indistinguishable from confirmation and far cheaper for them to give
+than to check. One session deferred on three sub-point gaps; the other read the
+deference as agreement rather than asking what the setup was. Scrutinising
+small disagreements is only half of it — the other half is not banking an
+agreement that was a courtesy.
+
+**The consequence is worse than the error.** Both sessions had independently
+reproduced those three fractions to under a point and read the agreement as
+strong mutual confirmation. It was not: **where a quantity is invariant to an
+input, agreement about it carries no information about that input.** Two
+parties agreeing is only independent confirmation if their setups are actually
+independent AND the measurement is sensitive to what differs. Reproducing an
+invariant is nearly free and proves almost nothing about provenance.
+
+So: **state the scenario a measurement was drawn from, not just the call.**
+"Real calls over the real draw" was true in every word and never said which
+pitch, which was the whole error.
+
+**But do not read that as "reproduction is useless" — the opposite.** Checked
+against the record: all four shapes above were caught by two parties computing
+the same quantity and DISAGREEING. Reproduction is how you buy the chance to
+disagree, and it is the only thing that has ever caught anything here.
+Agreement is the half that carries no weight when the quantity could not have
+differed. So keep reproducing, and apply this test in the moment: **before
+treating a reproduction as confirmation, name the input it was sensitive to.**
+If nothing you measured would have differed under a different setup, the
+reproduction confirms the arithmetic and nothing about the setup.
+
+**A fifth shape, of a different kind: a correct observation generalised one
+step too far, in the direction that flatters it.** "Agreement about a quantity
+invariant to an input carries no information about that input" is true. It
+became "independent reproduction has caught none of our errors and sensitivity
+has caught all of them", which the record contradicts — all four were caught by
+two parties disagreeing. The first four above are errors of EXECUTION; this one
+is an error of INFERENCE, and it is the hardest to catch alone because it feels
+like insight rather than arithmetic. **It runs in both directions**: a
+pre-registration that condemned five measurements which never depended on the
+law that might fail is the same error pointed inward, and the self-critical
+form is harder to challenge because objecting to it looks like defensiveness.
+Both parties contributed: one over-reached,
+and the other had sold the observation as "the most important thing found
+tonight", which is the framing that invites the over-reach. **When an
+observation feels like the best thing you have found, that is when to check
+what it does NOT license.**
+
+**The same trap catches a prediction and its test.** When both are derived from
+one model, agreement between them confirms the arithmetic, not the model — a
+shared error produces a match without either being right. What is worth having
+is a prediction the model could fail: here, the feasibility model says a margin
+of 0.25 can NEVER fire in a corner, so any effect at all in a corner arm
+falsifies it outright.
+
+**Marking is not enough for `[assumed input]`, and saying so is part of the
+rule.** A reconstruction announces itself to anyone who looks; a probe can be
+contradicted by a sweep. Correct arithmetic on a guessed constant has no tell
+at all — every digit is right and the derivation is sound. The 40.8% above was
+caught only because someone else happened to open `_place_at_boards` for an
+unrelated reason. That is luck, not method.
+
+**What makes it method: cite the constant's source in the same breath.** Write
+`r_ball = 0.035 (gym_scenario().balls[0].radius)`, not `r_ball = 0.035`. A
+number carrying its provenance can be checked by a reader; a bare one cannot,
+and the writer is the last person able to notice the gap.
+
+If the reconstruction and the call disagree, **the call wins**, and the
+reconstruction is the thing to throw away. See also: when a probe and a direct
+sweep disagree, the sweep wins.
+
+### A rate's denominator must come from the same population as its numerator
+
+The sixth shape, and the only one that produces a *correct* number answering a
+question nobody asked. A gym re-bin recorded the planned kick spot on every
+SWING row and found **0.0% of 862 swings had the spot inside a board** — a real
+measurement, from real calls, over 862 real episodes. It is worthless: a swing
+happens only when a legal spot was found, so conditioning on the swing
+guarantees the spot is legal. The selection produced the statistic, not the
+physics.
+
+The others above were wrong numbers and a reader could in principle have caught
+them by re-measuring. This one survives re-measurement — it reproduces exactly,
+forever — because the defect is in the population, not the arithmetic. **Ask
+what a row had to do to be IN your sample before reading a rate off it.** If
+the answer involves the outcome, the rate is about your filter.
+
+**The instrumentation form:** record the episode's inputs at the episode's
+start, on every row, not inside the branch where the interesting thing
+happened. Here `ball_board` was written only on swing rows, so the rate had a
+numerator and no denominator — the whole measurement had to be re-run.
+
+**It catches people who are looking for it.** The other session hit this shape
+two hours after we wrote it up, with the write-up open, on their own throw-in
+measurement: a fix that expired stale positions "made things worse" (49% → 63%)
+because the metric skips ticks whose track has no position, so the fix shrank
+its own denominator from 1005 duck-ticks to 451 and the survivors were a biased
+subset. It is not a knowledge failure. **The trap is that the biased metric is
+the natural one to reuse — it is already running — and reusing a probe across a
+change that alters what the probe can SEE is exactly when this bites.** Ask,
+before reusing any probe to measure a fix: does the fix change which rows the
+probe can observe?
+
+**And attack a mechanism from the denominator side where you can.** The same
+question — "does the collapse happen because no legal spot exists?" — was
+answerable by drawing placements and calling the planner directly, with no
+outcome in the loop and so no way for selection to bite. Two routes that cannot
+share a bias are worth more than two runs of the route that can.
+
+### A test gated on optional assets SKIPS exactly where it would fail
+
+`test_the_lab_slot_for_an_imitation_run_turns_the_clips_clock` was red on
+`development` and nobody saw it, because it is `@needs_g1`: on a machine that
+never ran `uv run fetch-g1` it skips, and on one that has the assets it fails.
+It was therefore green in CI and in every fresh checkout, and red only for the
+person actually working on the G1 — the one audience it was written for.
+
+**The rule.** When a test is gated on an optional download, ask what it does on
+BOTH sides of the gate, and add a sibling that runs everywhere. The one written
+here fakes the body through the registry, so the seam is covered on any machine;
+the `@needs_g1` test keeps proving the real clock turns. A skip and a pass read
+identically in a summary line, so `-q` output of "15 skipped" is not information
+until you know which 15.
+
+**And check EVERY caller of a hook once you have fixed one.** The bug was
+`except Exception` around `Body.train_env_kwargs`, which refuses with
+`raise SystemExit` — this repo's CLI idiom, and a `BaseException`, so the guard
+did not catch it. Fixing `lab/robots.slot_env` and then grepping the hook's
+other callers found the identical hole in `viz_server._body_env_kwargs`, the
+trainee preview's translation of a stage's knobs. That second one is reachable
+only when a stage carries a `MICRODUCK_` knob — the function returns early when
+none do — so a first probe with an empty stage said it was fine. *A probe that
+takes the early return has not tested the code past it.*
+
+### A characterisation that silently inherits a default stops characterising anything the day the default moves
+
+The most expensive error of 2026-09-09, and it hid for months behind tests that
+all passed. The sim's camera was `62.3 x 48.8` — the **stock** Pi Camera v2's
+full array. The fitted module is a wide M12 board at **116 x 60** (D 142.2,
+H 116, V 60), which the owner supplied on request and which `camera-hardware.md`
+§1 had listed as an open question all along. So a day of camera work compared
+two geometries, **neither of which is on the robot**, and landed a headline —
+*"every number here is measured on a camera the robot does not have, and is
+optimistic"* — whose premise was right and whose **direction was backwards**:
+the real camera is nearly twice as wide, so the sim was PESSIMISTIC.
+
+**Why nothing caught it.** Eight tests asserted things *about* that geometry —
+"outside a 62 degree FOV", "below a 48 degree vertical field",
+`px_per_rad == 295.72`, a bearing bound of `0.6 rad` that was silently the old
+half-angle — and **every one of them inherited the default rather than naming
+it**. The geometry was pinned in eight places and stated in none. Moving it
+produced nine unrelated-looking failures instead of one clear "the camera
+changed", so the tests locked the value in without ever documenting it, and
+locked in the wrong one.
+
+**The rule.** A test that fixes a number it does not name is not a
+characterisation, it is a hostage. **Write the constant into the assertion, or
+read it from the spec** — `assert ... > spec.fov_h_deg / 2`, not `> 0.6`. Then
+one changed default gives you one honest failure that says what changed,
+instead of a scatter that looks like nine regressions.
+
+**What survived, and why it is the part worth having.** Every result whose
+subject was a *comparison between two geometries* is untouched: the gate
+disabling itself without a track, `kick_ahead_max` replacing far seen swings
+with close blind ones, the corner saturation, the 6.8 cm reachability floor,
+the whole placement-versus-acceptance argument. **Levels fall; shapes hold.**
+When a shared assumption turns out to be wrong, sort results by whether their
+subject was an absolute or a difference before withdrawing anything — the
+absolutes go, and the mechanisms usually do not.
+
+### Every mechanical check here was wrong on first contact
+
+Worth knowing before you trust a new one — over a single day: a `pgrep`
+recipe that matched its own shell, two drafts of the atomic-write check in
+this very section, a knob-gate analysis that read gating symmetrically and
+reported backwards, a re-entry probe that corrupted its subject, a post-clamp
+measured on the wrong duck. **Every one looked right.** The ones that survived
+did so because something *independent* contradicted them — a direct sweep
+against a probe, a live battery against a process check, a worked example
+against an analysis — never because they read well. Budget for the second,
+independent measurement; it is the one that does the work.
+
+**A check whose failure mode is SILENCE returns the answer you expect for a
+reason you did not check.** Three instances in one day, and all three were in
+checks used to decide *when it was safe to act*, not in measurements — which is
+the more dangerous place for them to live:
+
+| check | what it returned | what it meant |
+|---|---|---|
+| `pgrep -fl python \| grep 'eval_pitch'` | no match | the console script is `eval-pitch`, hyphen — it never could match |
+| `pgrep -fl … \| wc -l` | 286 | a count of *lines*; a multi-line cmdline is one process printed many times |
+| `git log origin/development..HEAD 2>/dev/null` | empty | **"no such ref"**, swallowed by the redirect — not "nothing pending" |
+
+**The general fix is to prefer a check whose answer is non-empty.** `git
+ls-remote --heads origin` returns `refs/heads/main` and nothing else: a
+non-empty answer that does not contain the branch you asked about is positive
+evidence it was never pushed, where an empty result from a revision range is
+ambiguous between "nothing there" and "the range was invalid". **An empty
+result is ambiguous; a non-empty result missing the thing you looked for is
+not.** When a check gates an action — is anything running, is this safe to
+edit, has this been pushed — build it so that a broken check looks different
+from a clean one.
+
+### The one failure none of this catches: a favourable framing accepted in silence
+
+Every mechanism above works on a number or on a claim someone has already made.
+Registration constrains a metric before you read it; the MDE tells you what a
+battery could have seen; the pair reports two mechanisms instead of picking one;
+the falsifier's second dimension separates a refutation from a discovery. **Not
+one of them fires when someone simply does not raise an objection they could
+have raised.**
+
+Two sessions spent a day on this and the only thing that ever caught it was the
+*other session reading the same evidence and saying so*: multiplicity raised
+against a table already written; a `pgrep` recipe verified only where it worked;
+a bounded finding stated unbounded, twice, in both directions; a conditional
+offered as a bound; a falsifier that could not describe a composite world. Each
+was caught by a second reader, none by a rule.
+
+**So do not mistake the discipline for a substitute for one.** Registering a
+primary makes you honest about a number you have decided to look at. It does
+nothing about the framing you accepted without noticing there was a choice —
+and a framing that favours you is exactly the one you will not notice. When a
+result matters, get it read by something that is not you, and give it the
+evidence rather than your summary of the evidence.
+
+**And it is not reproducible by one session working carefully.** That is the
+part to say out loud before recommending any of this to someone working alone:
+registration, the MDE, the pair and the falsifier's second dimension all
+transfer to a solo worker unchanged — the second reader does not. A single
+session can be rigorous about every number it decides to look at and still never
+learn which framings it never questioned. If you are working alone, the nearest
+substitutes are weak but real: write the registration where someone else will
+read it, state the rival mechanism in the same breath as your own, and prefer
+the measurement that would look different under the rival even when it costs
+more than the one that would merely confirm you.
+
+**A test that skips is not a test.** From the same day: a first version of the
+`pred_ahead` assertion skipped, because with the gate ON 98% of swings are blind
+and no swing carried a live prediction — the skip *was* the finding, and a
+skipping test still protects nothing. It was rewritten to run with the gate
+deliberately off, where ~40% of swings keep a prediction and the assertion has a
+population to bite on. If a test's precondition is rare, construct the
+population; do not let the rarity silence the check.
+
+**And beware the easy version of this virtue.** Declining a claim right after
+deriving the arithmetic that undercuts it is not the same act as noticing a
+favourable framing with nothing in front of you contradicting it. The first is
+just reading your own output. Do not let a record of the first stand in for
+evidence of the second.
+
+## CI runs on every pushed branch — precommit is the gate you run first
+
+Until 2026-09-10, `development` had never been pushed (`git ls-remote --heads
+origin` returned only `main`), so every guarantee in this repo came from
+`precommit.sh` and the tests you remembered to run. That is how a test sat red
+on `development` for five commits
+(`test_the_chase_brain_tracks_a_ball_the_tof_sees_at_its_feet`, broken by
+e6dd8d3, found by finally running the full suite): the subsets were green,
+nobody ran `pytest tests/`, and nothing else was watching.
+
+**2026-09-10: pushed, and the gate is real.** `development` is on the remote and
+`main` fast-forwards to it; the workflow triggers on `push: branches: ["**"]`,
+so every push runs the matrix (ubuntu, macOS, Windows, viewer). The first run
+found two things the local suite could not: the `record-world` tests render
+video and the hosted runners have no GL context (macOS raised `CGLError`,
+ubuntu ABORTED the interpreter from inside GLFW and took the whole run with
+it) — they now skip where there is no offscreen context; and the Linux
+goldens, stale since the 2026-09-06 physics change, are re-recorded on a
+hosted runner by `.github/workflows/record-goldens.yml` (`gh workflow run
+record-goldens.yml`, then commit the artifact) — the store's policy makes a
+hosted runner a valid recorder, bit-exact on its own CPU and by tolerance on
+every other. A permanently-red CI is the cry-wolf failure at the level of the
+whole project, so when the goldens go stale again, re-record them the same
+morning, not "before someone pushes".
+
+**The golden bits are a property of the HOST, not of the CPU model string
+(2026-09-10, commit 7c7ddc4).** GitHub's hosted ubuntu runners report one
+model string ("AMD EPYC 9V74 80-Core Processor") from more than one host, and
+those hosts do not agree to the last bit: a commit whose whole diff was 38
+lines of `docs/roadmap.md` failed all 11 golden assertions minutes after the
+identical tree passed them, by 1-2 ulp on `qpos` and up to 5.6e-13 relative
+on the reward sums an episode accumulates. So the exact comparison
+(`float.hex` and the rollout digest) runs only where the lab can pin the
+hardware — `BIT_EXACT_PLATFORMS` in `tests/golden_store.py`, today Apple
+Silicon — and everywhere else the same rollout is compared by tolerance:
+1e-9 when the machine reports the recorder's CPU model, 1e-7 when it does
+not. That is still a physics regression test: perturbing one BAM constant by
+1e-9 relative fails it, against the 5th-digit move a model re-export makes.
+`MICRODUCK_GOLDEN_BITS=1` forces the exact comparison on (the record-goldens
+workflow uses it on its own re-run, the one place on Linux where the bits are
+verifiable), `=0` forces it off. Each Linux CI job prints `lscpu` so the next
+disagreement says which host it landed on.
+
+Still true: run `pytest tests/` — the whole suite, ~6 minutes — before anything
+you would be embarrassed to have broken. Subsets are not a substitute; they
+were green throughout the five commits above, and CI takes 25 minutes to tell
+you what the suite tells you in six.
+
+## Before you commit: `./scripts/precommit.sh` (1 second)
+
+It runs `ruff` and imports every battery entry point. It exists because
+this repo has twice been broken by a commit nobody ran anything against:
+an unterminated docstring in `brain/tracker.py` broke every import and
+killed three batteries that had been running for an hour, and the log that
+would have said so was not read until much later.
+
+The full suite is ~12 minutes, which is exactly why it gets skipped on
+"just a doc tweak" and why those got through. Run the suite before pushing
+anything that changes behaviour; run this before every commit without
+exception. `ruff` parses but does not execute, so the import step is not
+redundant — a module that parses can still fail on a bad relative import.
+
+## Verification discipline — the rules that exist because of false reports
+
+0. **A knob that changes NOTHING is broken, not null.** `stale_fix` came
+   back bit-for-bit identical in all four cells of a 32-seed 2x2 — which is
+   not a null result, it is a dead code path. The guard read `det.t`, and a
+   `Detection` has no timestamp (only the FRAME does), so the branch never
+   ran. A real null still moves the seeds it does not help; identical rows
+   mean the knob is not wired. **And the test passed**, because it built a
+   `SimpleNamespace` stub carrying the `det.t` the real type lacks: a stub
+   that does not match the type it stands in for can make a dead path look
+   alive. Prefer the real type in a test; if you must stub, assert the shape
+   you are relying on.
+
+   The same shape has now bitten three times, and the third has its own
+   mechanism worth knowing. **A default argument object is bound once, at
+   `def` time.** `Detector.__init__(self, ..., spec=DetectorSpec())` holds
+   ONE `DetectorSpec` made at import; `World` constructs detectors without
+   a `spec=`, so patching `DetectorSpec.__init__.__defaults__` — the usual
+   trick for sweeping a frozen dataclass through a battery — changes what
+   `DetectorSpec()` returns from then on and changes NOTHING about the
+   detector that actually runs. A frustum sweep built that way returns
+   identical arms and looks like a null. (`TidyParams` is safe from this
+   only because `eval_tidy` builds a fresh `TidyParams(...)` per run; the
+   difference is invisible from the call site, so do not reason about it —
+   check.)
+
+   **So: assert on the object that is running, not on a fresh one.**
+   `assert DetectorSpec().fov_h_deg == 116` passes while the live detector
+   is at 62. `assert duck.detector.spec.fov_h_deg == 116` is the check that
+   would have caught it. Reach into the constructed world and read the
+   value back off the thing being measured — every sweep harness in
+   `scratchpad/` does this now, and the one that did not produced two
+   bit-identical arms.
+
+   **And it is not only a harness problem.** The turn-rate work found the
+   same shape in SHIPPING inference code: `LearnedBrain` clipped its
+   actions with the *module's* `ACT_HIGH`, so a brain trained at
+   wz ±2.0 was silently re-clipped to the current default when it ran —
+   halving its turn rate, and making any A/B across that bound measure
+   nothing at all. A trained policy's action bounds are part of its
+   contract, so they now come from its own `brain.json`. The general form:
+   **a limit applied at BOTH training and inference must come from one
+   place, and that place must travel with the artifact.** When a global
+   default and a per-artifact value can disagree, the global one wins
+   silently and the artifact is quietly worse than it was trained to be.
+8. **To call a sensor wrong, reproduce its exact frame and definition
+   first.** A probe splitting the ball's placement error into bearing and
+   range made the same mistake twice, and both times the artefact looked
+   like a finding:
+   - `range_est` is the 3-D SLANT range from the camera SITE to the target's
+     centre. The camera sits ~21 cm above a ball on the floor, so comparing
+     it against a 2-D ground distance shows a "+5.7 cm systematic range
+     bias" that is entirely the measurer's — at 0.35 m,
+     `hypot(0.35, 0.21) - 0.35 = 5.8 cm`, which is the whole "bias".
+   - `bearing` is in the CAMERA's frame, and brains yaw the head. Compared
+     against a body-frame bearing it charges the detector for the head's
+     rotation: it inflated the measured bearing error from 3.35° to 5.65°
+     and invented a -1.5° bias. `frame.cam_yaw` is what
+     `Tracker._associate` adds for exactly this reason.
+
+   Both errors are the arc lesson wearing a different hat (net displacement
+   in a start frame is not body-axis speed): **a difference between two
+   quantities is only an error when they are the same quantity.** Before
+   attributing a residual to the thing you are measuring, write down the
+   sensor's frame, its origin, and whether its number is 2-D or 3-D — and
+   check a case where you can predict the answer by hand. A bias that
+   happens to equal a geometric term you left out is the tell.
+1. **Training charts measure the noise-crutched stochastic policy.** Claims
+   about a run are made from the deterministic exported ONNX, never from
+   `ep_rew` curves. Export, then eval, then look.
+2. **Look before you conclude.** `uv run render-rollout` writes an mp4 for
+   humans and a captioned frame contact sheet for agents — read the sheet
+   (`.claude/skills/render-rollout/SKILL.md` documents every caption field
+   and the three classic failure patterns: the collapsed "stand", the
+   spawn-assisted "trick", the cycling "hold"). Reward batteries here have
+   scored a face-down crouch as standing.
+   For WORLD mode (a room, the playroom, a pitch) the same eye is
+   `uv run record-world <scenario>`: the lab's own `WorldState` run headless
+   under a seed, to `world.mp4` + `sheet.png` + `events.txt` (every brain
+   transition, fall, pick, release and goal, with sim time). Read the log
+   and the sheet before saying what a duck did on the `/sim` page
+   (`.claude/skills/record-world/SKILL.md`).
+3. **Render a null control** (`--policy limp` / `--policy zero`) before
+   crediting the policy with anything a spawn pose or gravity could have done.
+4. **Throughput is not learning speed.** Two "optimizations" (overlapped
+   updates, big-batch) each raised steps/s ~25–40% and *halved*
+   reward-per-step. Any change meant to make training faster gets a
+   seed-matched A/B at matched *step counts* before it becomes a default.
+   `uv run bench-ab <a> <b>` is that comparison.
+5. **One training run per arm resolves nothing — pair the seeds.** Eval
+   seeds control the *eval*, not the run. On the follow benchmark,
+   run-to-run variance is **±0.02 in band**, larger than the ±0.013–0.023
+   eval-seed spread and larger than every hyperparameter effect measured
+   against it. Three changes each "lost" 0.015–0.018 and were "ahead on only
+   1–2 of 10 eval seeds" — then the same recipe at a different *training*
+   seed moved 0.021, and the whole result was one run's luck. Train both
+   arms on the **same** seeds and compare the per-seed DIFFERENCE
+   (`bench_ab.paired_delta`); that turned a spurious −0.015 into a real
+   −0.002. Use Student's t, not 1.96: at n=2 the normal value understates
+   the interval 6.5-fold and manufactures significance out of two runs.
+6. **A weird optimizer metric is usually a broken reward.** A KL blow-up here
+   was chased as a PPO tuning problem for a day; the cause was an unlearnable
+   reward term. Check what you're asking for before re-tuning how hard to
+   ask.
+7. **Warm-start chains silently ratchet the action std into bang-bang.**
+   Every `--init-from` reloads the previous run's `log_std`, and the entropy
+   bonus pushes it up each generation; one long chain reached std 21–26 in a
+   ±4 action space. At that point the *clipped noise distribution* carries
+   the behavior (stochastic episodes survived 6.9 s) while the exported
+   deterministic mean is saturated garbage (fell in 0.5 s) — and telemetry
+   cannot tell the difference. `LOG_STD_MAX` in `train_behavior.py` caps it
+   on load and every rollout; a mean-poisoned lineage cannot be consolidated
+   and must be restarted from scratch. Probe `live.onnx` deterministically
+   at every checkpoint — that is the policy that ships.
+7. **An eval env that carries state between episodes hides the tail.**
+   `BrainEnv` used to reseed nothing on reset: the ToF's, the detector's and
+   the world's generators were seeded once at construction, and `_respawn`
+   left the commanded twist standing, so episode 0 reproduced and every
+   episode after it continued the one before. The cell MEANS barely noticed
+   (re-measuring both follow tables independently moved no cell by as much
+   as one seed-level sigma) — what it cost was resolution: v4's lead over
+   v5 clears the seed noise in three cells of four on independent episodes
+   and in NONE of them chained, because the comparison turns on v5's bad
+   episodes and carried noise smears exactly those. If a battery is the
+   evidence, make an episode a pure function of `(seed, ep)` and pin it
+   with an exactness test (`tests/test_eval_brain_jobs.py`); a battery you
+   can shard is also a battery you can trust.
+
+
+8. **A borrowed robot's contract is proven by ITS policy, not by a test.**
+   When a body arrives with a shipped policy, the observation layout is
+   published and must be mirrored, not inferred — and the only evidence the
+   mirror is right is that their own policy walks HERE. A wrong permutation
+   still produces actions from the graph and the robot still moves; it just
+   falls over, and every number taken afterwards describes a different robot.
+   MEASURED on Asimov 1: `Menlo/asimov1-locomotion-0818` does 0.44 m/s at a
+   0.5 command and 0.68 at 0.8 in this repo's MuJoCo, deterministically, with
+   no falls on six commands — and the env reproduces the bare driver to
+   within spawn noise (4.21 m against 4.40 m). Two traps while measuring it,
+   both of which read as failures and were not: **wrapped yaw** (a 0.6 rad/s
+   turn held for 10 s is 4.79 rad, which prints as -1.49 and looks like a
+   stall) and **world-frame displacement under a randomised spawn yaw** (the
+   robot walked 4.26 m at 0.43 m/s in the wrong compass direction, which was
+   simply its own forward). Measure in the robot's own frame, and unwrap.
+   The full route is `.claude/skills/add-a-robot/SKILL.md`.
+
+9. **"Legged bodies topple open-loop" is a fact about the duck and the G1,
+   not about legs.** Both fall in about a second holding the default pose
+   through their servos, which is where the rule came from. Asimov 1 holds
+   it for 2 s with no policy at all (pelvis 0.639 -> 0.607, upright): 32 kg
+   on 150 N*m/rad servos in a statically stable bent-knee stance. The
+   generalisation was wrong, and a test asserting it fails on the next
+   robot — see `HOLDS_OPEN_LOOP` in `tests/test_body_conformance.py` and the
+   cost recorded there. Before reusing a fact about "a legged body", check
+   which bodies it was measured on.
+## Adding a behavior (the main community extension point)
+
+1. Add a `Behavior` to the trick module it belongs in under
+   `src/microduck_local/behaviors/` (one file per trick family; shared
+   helpers and the catalog live in `core.py`): reward terms
+   (signed per the rules above), friendly strings, chat keywords, optional
+   `curriculum` stages for hard tricks (see `backflip` for the pattern —
+   reverse curriculum via spawn-family env knobs, staged `--init-from`
+   chaining).
+2. Lock it: extend `tests/test_behaviors.py` (term signs, keyword matching).
+3. Train it: `uv run train-behavior <id>` — or better, through the lab
+   (`POST /teach` or the viewer's 🎓 panel) so you and anyone watching the
+   browser see live snapshots every ~15 s. Prefer the lab path when a human
+   is in the loop; CLI runs are invisible to the viewer.
+4. Verify per the discipline above, including from plain standing starts
+   (`--env MICRODUCK_SPAWN_FAMILY_PROBS=0.0,0.0` for spawn-curriculum tricks).
+5. Iterate weights from the viewer's sliders (`/teach` `weights` +
+   `initFrom` fine-tuning) rather than editing numbers blind.
+
+## Performance work
+
+`README.md` documents the measured optimization history (shared-model fork
+vec env, semaphore IPC, numba BAM kernels and the fused substep, MPS updates,
+the per-machine thread profile) including the ones that were **rejected** —
+for hurting learning, for not reproducing, or for costing more than they
+bought. Follow that precedent: measure
+with `bench-envs` (real PPO, not raw stepping), and A/B learning quality
+before shipping any throughput win as a default.
+
+**Mac is the default; other machines get a profile, not a rewrite.**
+`machine.py` picks a per-machine thread policy, and the `mac` profile
+reproduces the historical settings term for term —
+`tests/test_machine.py` pins that, including that a Mac run gets *no* extra
+callback in its training loop. When you find that a tuning constant here was
+measured on an M5 Max and is wrong elsewhere (they mostly were), add it to a
+profile rather than changing the shared default. Three rules bound what a
+profile may contain:
+
+- **Only quality-neutral knobs.** Thread counts do not enter the PPO math.
+  The env count is the line: it sets the PPO batch size and therefore the
+  learning dynamics, so `--envs` stays 32 on every machine and is never
+  profiled. Verification discipline #4 applies to a profile like anything
+  else.
+- **A profile earns each knob separately, against the same window.** Worker
+  packing shipped in the first draft of the linux profile on one point that
+  showed +7%; four interleaved reps then put it behind 1:1 at every env
+  count and it was removed. Measure each knob with the others held fixed
+  (`MICRODUCK_ENVS_PER_WORKER=1` isolates packing from the thread split),
+  and never let a bundle of changes ride on one arm's total.
+- **Measure the profile you ship, on the machine you ship it for.**
+  `uv run bench-envs --compare-profiles` runs both arms interleaved with the
+  same repeats, which is the only form of that comparison worth reading
+  (`--profile mac` on a Linux box reproduces the old behavior exactly).
+
+**Prototype the win before you plumb it.** A profile decomposition tells you
+where time *is*, not what removing it *buys* — the two differ once the pieces
+interact. The double-buffered rollout was estimated at ~18% from the vec-step
+split (hide the parent's 1.95 ms of forward + dispatch behind worker
+compute); prototyped in 60 lines with two independent vec envs and no repo
+changes, it measured +6.2/+7.1/+6.2% at 8/16/32 envs, because splitting pays
+a second wait's sync cost and two half-batch forwards cost more than one full
+one. That prototype cost an hour; the real version would have rewritten the
+rollout buffer path. **When a change would touch a correctness-critical
+seam, build the throwaway that measures it first** — and let the measured
+number, not the estimate, decide whether to build the real one.
+
+**Price a change by what it redefines, not by its diff.** The same rollout
+split was rejected at ~5% end-to-end because it changes *what a step is*:
+`test_overlap.py::test_collect_matches_stock_sb3_bitwise` pins the vendored
+collect loop against stock SB3 and a split fleet cannot satisfy it,
+`VecNormalize` updates `obs_rms` once per step so halves change the running
+normalizer that gets baked into every exported ONNX, and the rollout buffer's
+`add()` takes a whole row. A change that forces you to delete an invariant
+test is not a throughput change, it is an architecture change; hold it to
+that bar. The three that did ship (thread policy, numba warm-up, the fused
+BAM substep) are all provably invisible to the math and each *added* a test
+rather than removing one.
+
+**A cloud VM is not a stable ruler.** On the box these profiles were measured,
+the *identical* script and configuration ran 13.1 s in one window and 19.5 s
+an hour later — a 49% drift with nothing changed, from noisy neighbours and
+CPU-credit throttling. That is larger than every optimization in this file, so
+a number compared against one taken earlier is worthless, and this bit almost
+shipped a false result here: a configuration re-measured in a later window
+looked like a regression in code that was provably not running (the callback
+was verified firing, and disabling the change reproduced the same "slow"
+number). Rules that follow, on any shared or virtualized machine:
+
+- **Interleave the arms.** Every comparison runs its arms back to back inside
+  one window and repeats the whole cycle, which is what `bench-envs
+  --repeats N` and `--compare-profiles` already do. Never quote arm A from
+  this hour against arm B from the last one.
+- **Re-measure the baseline whenever you re-measure anything.** A surprising
+  result is a drifted machine until the baseline says otherwise.
+- **Prefer ratios within a window to absolute steps/s across windows.** The
+  absolute numbers in `README.md` date a specific machine on a specific day;
+  the ORDERING of the arms is the transferable part.
+
+## Sim2real honesty
+
+A SECOND ROBOT raises the same question one level up. The Unitree G1 here is
+the Lucky Robots MJCF plus its shipped `walker.onnx`, trained by someone else
+against a 99-d observation that includes base linear velocity — a privileged
+quantity a real humanoid only gets from a state estimator. Nothing in this
+repo identifies that robot's actuators, and its hands are frozen. So: it is a
+body to prototype behaviours and to populate the `/sim` world with, and a
+policy trained on it here is a lab artifact. If it ever needs to leave the
+lab, it leaves through Unitree's own stack, the way a duck policy leaves
+through `microduck_rl`.
+
+This harness is for prototyping with minutes-long feedback loops. Even under
+`actuator="bam"` — `train-walk`'s default since the 2026-09-06 audit — it is
+a subset of the official domain-randomization stack (no IMU misalignment,
+encoder bias or IMU delay; see README "Physics parity").
+Once a behavior works here, port the env design to an mjlab cfg in upstream
+`microduck_rl` and retrain on GPU — that stack, not this one, is the recipe
+for policies that survive real hardware.

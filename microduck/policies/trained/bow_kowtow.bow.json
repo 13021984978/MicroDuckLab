@@ -1,0 +1,12 @@
+{
+  "closed_loop_bow": true,
+  "trigger_key": "B",
+  "note": "这个策略的 twist[0] 是姿态指令（0=站 / 1=磕），不是前进速度。实验室据此把它从共享方向键上摘下来，只吃自己的触发键：按住 B 磕，松开站回去。",
+  "measured_2026_12_16": {
+    "scene": "scene.xml (全碰撞)",
+    "stand_trunk_m": 0.101,
+    "bow_trunk_m": 0.068,
+    "bow_beak_min_m": 0.089,
+    "rise_trunk_m": 0.089
+  }
+}
