@@ -82,3 +82,12 @@ node_modules/
 !/microduck/
 /microduck/*
 !/microduck/policies/
+
+# --- training-stack：GPU 训练栈运行时产物，不入库 -------------------------
+# 依赖虚拟环境、训练日志/检查点、训练台运行记录与本地日志目录
+training-stack/software/training/.venv/
+training-stack/software/training/logs/
+training-stack/software/training-studio/state/
+training-stack/software/training-studio/state-real/runs/
+training-stack/**/.pytest_cache/
+_logs/

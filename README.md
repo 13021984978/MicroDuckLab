@@ -159,6 +159,11 @@ vendored here.
   - **⤓ ONNX download** on any run (the baked export, normalizer included), and
     **⚙ settings** to connect your own Hugging Face token (stored and
     validated today; the GPU-job launcher is not wired up yet)
+- **`training-stack/`**: GPU 批量训练栈（mujoco_warp + rsl_rl），与上面的 CPU-MuJoCo / SB3 实验室相互独立
+  - `software/training/`：mjlab 任务环境、奖励配置、舵机/机器人几何与 `uv.lock` 依赖锁
+  - `software/training-studio/`：训练台后端、网页界面、配方校验与训练进度上报
+  - `software/studio/web/`：训练台复用的三维查看器静态资源（模型网格、vendor 库）
+  - 需要 NVIDIA CUDA GPU；运行时的 `.venv`、`logs/`、`state/runs/` 不入库，详见 [`training-stack/README.md`](training-stack/README.md)
 
 ![Teaching a trick from the browser](docs/media/teach.png)
 
