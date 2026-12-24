@@ -105,6 +105,9 @@ export interface Key {
   /** Intended trunk pitch, radians. NEGATIVE = lean back (the trunk's
    *  projected gravity acquires -x) — the server documents and tests this. */
   rootPitch: number;
+  /** Trunk ROLL, radians, right-handed about +X. Optional: a clip saved before
+   *  the roll slider existed has no field and reads as 0. */
+  rootRoll?: number;
 }
 
 export interface Clip {
@@ -152,6 +155,9 @@ export type StoredClip = Clip & {
 export interface Pose {
   joints: number[];
   rootPitch: number;
+  /** Trunk roll, radians (right-handed about +X). Omitted == 0, which is the
+   *  pre-roll behaviour (a stale caller or a test fixture stays valid). */
+  rootRoll?: number;
 }
 
 /** The duck's joint count — the fallback before any metadata has arrived.
@@ -161,11 +167,13 @@ export const NUM_JOINTS = 14;
 export const ROOT_SEL = -1;
 
 export function zeroPose(numJoints = NUM_JOINTS): Pose {
-  return { joints: new Array(numJoints).fill(0), rootPitch: 0 };
+  return { joints: new Array(numJoints).fill(0), rootPitch: 0, rootRoll: 0 };
 }
 
 export function defaultPose(meta: JointsMeta | null): Pose {
-  return meta ? { joints: meta.joints.map((j) => j.default), rootPitch: 0 } : zeroPose();
+  return meta
+    ? { joints: meta.joints.map((j) => j.default), rootPitch: 0, rootRoll: 0 }
+    : zeroPose();
 }
 
 export function newClip(meta: JointsMeta | null, name = "untitled"): Clip {
@@ -257,6 +265,9 @@ export function withKey(clip: Clip, t: number, pose: Pose): Clip {
     t: at >= 0 ? clip.keys[at].t : round3(t),
     joints: [...pose.joints],
     rootPitch: pose.rootPitch,
+    // 只在真用了横滚时写进关键帧：没有横滚的 clip 与旧版逐字节一致（老测试
+    // 和旧文件都不必改）。
+    ...(pose.rootRoll ? { rootRoll: pose.rootRoll } : {}),
   };
   const keys = at >= 0 ? clip.keys.map((k, i) => (i === at ? key : k)) : [...clip.keys, key];
   keys.sort((a, b) => a.t - b.t);
@@ -382,6 +393,7 @@ export async function fetchPose(pose: Pose, robot: RobotId = "microduck", signal
       body: JSON.stringify({
         joints: pose.joints,
         rootPitch: pose.rootPitch,
+        ...(pose.rootRoll ? { rootRoll: pose.rootRoll } : {}),
       }),
       signal,
     })
@@ -407,6 +419,7 @@ export async function fetchIk(
       body: JSON.stringify({
         joints: pose.joints,
         rootPitch: pose.rootPitch,
+        ...(pose.rootRoll ? { rootRoll: pose.rootRoll } : {}),
         targets,
         ...(pins ? { pins } : {}),
       }),
@@ -415,29 +428,80 @@ export async function fetchIk(
   );
 }
 
+/** 一次请求，按可信度依次试基地址，并且失败后重试一次。
+ *
+ *  规则来自两次真实的踩坑：
+ *  1. `:8788` **只在页面本身跑在本机时**才试 —— 从公网访问时那个端口根本没暴露，
+ *     试它只会白等一个连接超时，然后把错误信息撑得像是「全都连不上」。
+ *  2. 服务重启的那十几秒里第一次请求必然失败，所以同一个地址再试一次
+ *     （间隔 400ms）—— 老师点保存时正好赶上重启，不该看到红色报错。
+ *  3. 全部失败才报错，并列出试过哪些地址，方便一眼看出断在哪一段。 */
+async function labFetch(path: string, init?: RequestInit): Promise<Response> {
+  // 相对路径优先：`/labapi/...` 跟着当前页面的 origin 走，不受 host/端口/隧道域名的
+  // 影响 —— 之前用绝对地址拼 host，一旦页面所在 origin 与拼接结果哪怕差一点点
+  // （端口、hostname 大小写、反向代理前缀），浏览器就直接 failed to fetch。
+  const hostname = typeof window !== "undefined" ? window.location.hostname : "";
+  const isLocal = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(hostname);
+  const scheme =
+    typeof window !== "undefined" && window.location.protocol === "https:" ? "https" : "http";
+  const bases = [
+    "/labapi",                                              // 同源相对路径（首选）
+    LAB_HTTP,                                               // 页面自己算出来的地址
+    typeof window !== "undefined" ? `${scheme}://${window.location.host}/labapi` : null,
+    isLocal ? `${scheme}://${hostname}:8788` : null,         // 仅本机：直连 lab
+  ].filter((b, i, all): b is string => Boolean(b) && all.indexOf(b) === i);
+  const tried: string[] = [];
+  for (const base of bases) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await fetch(`${base}${path}`, init);
+      } catch (err) {
+        if (attempt === 1) tried.push(base);
+        else await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  }
+  const err = new Error(
+    `连不上鸭子实验室（试过 ${tried.join("、")}）—— 服务可能正在重启，刷新页面重试`
+  );
+  // 打标记：调用方据此只对「网络层失败」做 POST 兜底，服务端拒绝（422/403）照原样抛。
+  (err as Error & { code?: string }).code = "LAB_UNREACHABLE";
+  throw err;
+}
+
 export async function listClips(): Promise<StoredClip[]> {
-  const data = await jsonOrThrow(await fetch(`${LAB_HTTP}/clips`));
+  const data = await jsonOrThrow(await labFetch(`/clips`));
   return data.clips ?? [];
 }
 
 export async function loadClip(name: string): Promise<Clip> {
-  return jsonOrThrow(await fetch(`${LAB_HTTP}/clips/${encodeURIComponent(name)}`));
+  return jsonOrThrow(await labFetch(`/clips/${encodeURIComponent(name)}`));
 }
 
 export async function putClip(clip: Clip): Promise<StoredClip> {
-  return jsonOrThrow(
-    await fetch(`${LAB_HTTP}/clips/${encodeURIComponent(clip.name)}`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(clip),
-    })
-  );
+  const path = `/clips/${encodeURIComponent(clip.name)}`;
+  const init: RequestInit = {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(clip),
+  };
+  try {
+    return jsonOrThrow(await labFetch(path, init));
+  } catch (err) {
+    // 只有「连不上」才换方法：校园网/企业网关常拦 PUT，但 POST 是通的。
+    if ((err as Error & { code?: string })?.code !== "LAB_UNREACHABLE") throw err;
+    return jsonOrThrow(await labFetch(path, { ...init, method: "POST" }));
+  }
 }
 
 export async function removeClip(name: string): Promise<void> {
-  await jsonOrThrow(
-    await fetch(`${LAB_HTTP}/clips/${encodeURIComponent(name)}`, { method: "DELETE" })
-  );
+  const path = `/clips/${encodeURIComponent(name)}`;
+  try {
+    jsonOrThrow(await labFetch(path, { method: "DELETE" }));
+  } catch (err) {
+    if ((err as Error & { code?: string })?.code !== "LAB_UNREACHABLE") throw err;
+    jsonOrThrow(await labFetch(`${path}/delete`, { method: "POST" }));
+  }
 }
 
 /** What the streamer has queued: a plain preview, or an IK solve. */

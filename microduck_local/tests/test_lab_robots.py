@@ -11,6 +11,7 @@ policy's body, and a width mismatch is refused rather than stepped.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import math
 import time
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from test_lab import fake_popen  # noqa: F401 — fixture: fakes the trainer
 
 from microduck_local import viz_server as V
@@ -34,6 +35,21 @@ def _endpoint(app, path: str, method: str):
         if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or ()):
             return r.endpoint
     raise AssertionError(f"no {method} {path} route")
+
+
+def _scene(app, robot: str = "microduck") -> dict:
+    """`GET /scene` decoded, the way the browser gets it.
+
+    The handler answers wire bytes now — it serves a pre-gzipped copy built
+    once per body plus an ETag — so a test that wants the payload has to go
+    through the real handler and inflate, exactly like the viewer."""
+    req = Request({"type": "http", "method": "GET", "path": "/scene",
+                   "headers": [(b"accept-encoding", b"gzip")]})
+    resp = _endpoint(app, "/scene", "GET")(request=req, robot=robot)
+    body = resp.body
+    if resp.headers.get("content-encoding") == "gzip":
+        body = gzip.decompress(body)
+    return json.loads(body)
 
 
 def _run(tmp_path, name: str, robot: str | None, obs_dim: int = 61):
@@ -146,11 +162,10 @@ def test_scene_endpoint_serves_the_robot_you_ask_for(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setenv("LAB_STATE_PATH", str(tmp_path / "lab-state.json"))
     app = V.make_app([])
-    get_scene = _endpoint(app, "/scene", "GET")
-    duck = get_scene()
+    duck = _scene(app)
     assert duck["bodies"] and duck["geoms"]
     with pytest.raises(HTTPException) as e:
-        get_scene(robot="wombat")
+        _scene(app, "wombat")
     assert e.value.status_code == 404
 
 
@@ -159,11 +174,10 @@ def test_scene_endpoint_serves_the_g1_meshes(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setenv("LAB_STATE_PATH", str(tmp_path / "lab-state.json"))
     app = V.make_app([])
-    get_scene = _endpoint(app, "/scene", "GET")
-    sc = get_scene(robot="g1")
+    sc = _scene(app, "g1")
     assert sc["bodies"][1] == "pelvis"
     assert sc["meshes"] and sc["vertScale"] == 0.001
-    assert sc != get_scene()
+    assert sc != _scene(app)
 
 
 @needs_g1
@@ -974,8 +988,7 @@ def test_scene_endpoint_serves_the_mars_meshes(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setenv("LAB_STATE_PATH", str(tmp_path / "lab-state.json"))
     from microduck_local.robots import mars
-    get_scene = _endpoint(V.make_app([]), "/scene", "GET")
-    sc = get_scene(robot="mars")
+    sc = _scene(V.make_app([]), "mars")
     assert len(sc["meshes"]) == 14, (
         "mars.urdf ships nine visual STLs; the tyres come out of base.STL, a "
         "servo case out of each of link2/link3.STL, and the face panel and "
@@ -1001,8 +1014,7 @@ def test_scene_endpoint_serves_the_mars_meshes(tmp_path, monkeypatch):
 def test_scene_endpoint_serves_a_discovered_bodys_meshes(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setenv("LAB_STATE_PATH", str(tmp_path / "lab-state.json"))
-    get_scene = _endpoint(V.make_app([]), "/scene", "GET")
-    sc = get_scene(robot=GO2)
+    sc = _scene(V.make_app([]), GO2)
     assert len(sc["meshes"]) == 16, "the Go2's visual group holds 16 meshes"
     assert sc["geoms"] and sc["bodies"]
 
@@ -1067,8 +1079,7 @@ def test_a_metre_tall_body_is_framed_as_a_metre_tall_body(tmp_path, monkeypatch)
     """
     monkeypatch.setattr(V, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setenv("LAB_STATE_PATH", str(tmp_path / "lab-state.json"))
-    get_scene = _endpoint(V.make_app([]), "/scene", "GET")
-    size = get_scene(robot="g1")["size"]
+    size = _scene(V.make_app([]), "g1")["size"]
     assert size["height"] == pytest.approx(1.307, abs=0.01)
     assert size["width"] == pytest.approx(0.534, abs=0.01)
 
@@ -1079,26 +1090,26 @@ def test_an_unfetched_bodys_scene_404s_with_the_command_that_fixes_it(
     problems, and the palette's ⤓ answers only one of them."""
     monkeypatch.setattr(V, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setenv("LAB_STATE_PATH", str(tmp_path / "lab-state.json"))
-    get_scene = _endpoint(V.make_app([]), "/scene", "GET")
+    app = V.make_app([])
     # (a) the body is in the registry but its ASSETS are gone. `visual_scene`
     # would raise deep inside a mesh read; the gate is `Body.ready()`.
     body = REG.registry().get("mars")
     if body is not None:
         monkeypatch.setattr(type(body), "ready", lambda self: False)
         with pytest.raises(HTTPException) as e:
-            get_scene(robot="mars")
+            _scene(app, "mars")
         assert e.value.status_code == 404
         assert "fetch-robot mars" in str(e.value.detail), e.value.detail
     # (b) nothing fetched at all — the id is still KNOWN (registry.ids lists a
     # built-in whose assets are absent), so the answer is still the command.
     monkeypatch.setattr(REG, "registry", lambda: {})
     with pytest.raises(HTTPException) as e:
-        get_scene(robot="mars")
+        _scene(app, "mars")
     assert e.value.status_code == 404
     assert "fetch-robot mars" in str(e.value.detail)
     # (c) and a body nobody has ever heard of is a different sentence
     with pytest.raises(HTTPException) as e:
-        get_scene(robot="wombat")
+        _scene(app, "wombat")
     assert "unknown robot" in str(e.value.detail)
 
 

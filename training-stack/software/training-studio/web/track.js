@@ -2,6 +2,7 @@ import {html,useState,useEffect,useRef} from '/shared/vendor/preact-htm.module.j
 import {Icon,Badge} from './ui.js';
 import {request} from './client.js';
 import {sortedFrames,frameAt,sampleTrack,setJoint,clearJoint,clearAllJoints,upsertFrame,removeFrame} from './trackstate.js';
+import {slotsFull} from './state.js';
 
 const JOINTS=[
   ['left_hip_yaw','左髋偏航','左腿'],['left_hip_roll','左髋横滚','左腿'],['left_hip_pitch','左髋俯仰','左腿'],['left_knee','左膝','左腿'],['left_ankle','左踝','左腿'],
@@ -200,7 +201,7 @@ export function TrackEditor({state,onNew,onToast}){
           try{const r=await request(`/api/tracks/${savedId}/lab-clip`,{method:'POST',body:{}});
             onToast&&onToast({text:`已发送「${r.clip.name}」到 duck-lab（${r.clip.keys} 帧）`});}
           catch(e){onToast&&onToast({text:e.message,error:true});}
-        }} disabled=${!savedId}>发送到 duck-lab</button><button class="btn" type="button" disabled=${busy==='save'} onClick=${()=>save()}>${busy==='save'?'保存中…':'保存动作'}</button><button class="btn primary" type="button" disabled=${busy==='save'||state?.active_run_id} onClick=${train}><${Icon} name="play" size=${14}/>短试跑</button><button class="btn" type="button" disabled=${!smokePassed||busy==='save'||state?.active_run_id} onClick=${trainFormal}>正式训练</button></div>
+        }} disabled=${!savedId}>发送到 duck-lab</button><button class="btn" type="button" disabled=${busy==='save'} onClick=${()=>save()}>${busy==='save'?'保存中…':'保存动作'}</button><button class="btn primary" type="button" disabled=${busy==='save'||slotsFull(state)} onClick=${train}><${Icon} name="play" size=${14}/>短试跑</button><button class="btn" type="button" disabled=${!smokePassed||busy==='save'||slotsFull(state)} onClick=${trainFormal}>正式训练</button></div>
         <p class="field-help">${smokePassed?'短试跑已通过，可以开始正式训练。':'保存后先做 64 环境 × 5 轮短试跑；通过后解锁正式训练。'}</p>
         <div class="track-list">${tracks.length?tracks.map(t=>html`<div class="track-row"><button type="button" class=${t.id===savedId?'chosen':''} onClick=${()=>load(t.id)}><b>${t.name}</b><small>${t.period_s.toFixed(1)} s · ${t.keyframes} 帧${t.smoke_passed?' · 短试跑已通过':''}</small></button><button type="button" class="icon-button" aria-label=${`删除 ${t.name}`} onClick=${()=>removeTrack(t)}><${Icon} name="close" size=${14}/></button></div>`):html`<p class="field-help">还没有保存的动作。</p>`}</div>
       </section>

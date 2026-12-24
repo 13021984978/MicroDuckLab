@@ -216,30 +216,9 @@ export function AiPanel() {
     }
   }
 
-  if (!open)
-    return (
-      <button
-        onClick={() => setOpen(true)}
-        title="说一句话，AI 帮你排动作 + 配奖惩 + 定训练步数"
-        style={{
-          position: "absolute",
-          bottom: 14,
-          left: "calc(50% + 62px)",
-          background: "rgba(14,16,20,0.86)",
-          color: "#e8e6e1",
-          border: "1px solid rgba(255,255,255,0.12)",
-          borderRadius: 10,
-          padding: "8px 12px",
-          fontFamily: mono,
-          fontSize: 12,
-          cursor: "pointer",
-          backdropFilter: "blur(6px)",
-          zIndex: 20,
-        }}
-      >
-        ✨ AI 编排
-      </button>
-    );
+  // 独立的「✨ AI 编排」悬浮按钮已移除：AI 生成动作现在长在 🎬 动作面板里
+  // （一句话 → 关键帧直接进时间轴预览）。这个面板留给将来需要整段编排时再用。
+  if (!open) return null;
 
   const usedTerms = plan ? plan.terms.filter((t) => t.weight !== t.default) : [];
 

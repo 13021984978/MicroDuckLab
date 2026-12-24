@@ -130,6 +130,119 @@ def system_prompt(joints_meta: dict, cards: list[dict]) -> str:
     )
 
 
+#: imitate 配方里可以被老师用一句话调整的项，以及它们的意思和合理区间。
+#: 这张表就是给模型的「能碰的东西」清单 —— 不让它发明新的奖惩项。
+REWARD_TERMS = {
+    "pose_match": ("匹配动画姿势（腿/站姿）", 0.0, 8.0),
+    "head_match": ("头部关节跟随动画", 0.0, 30.0),
+    "rotation_match": ("匹配动画的转动时机", 0.0, 4.0),
+    "stick_it": ("一次性动作结尾站稳在双脚上", 0.0, 12.0),
+    "on_feet": ("循环动作全程保持站高", 0.0, 20.0),
+    "travel": ("真的往前走", 0.0, 6.0),
+    "no_slip": ("踩地的脚不许打滑（惩罚）", 0.0, 4.0),
+    "no_spin": ("不许原地乱转（惩罚）", 0.0, 4.0),
+    "gentle_head": ("头磕地惩罚", 0.0, 6.0),
+    "soft_landings": ("落地砸下惩罚", 0.0, 6.0),
+    "no_limit_parking": ("关节顶着限位磨（惩罚）", 0.0, 4.0),
+    "save_energy": ("电机用力惩罚", 0.0, 3.0),
+    "smooth_moves": ("抖一下惩罚", 0.0, 4.0),
+    "jitter": ("伺服高频抖动惩罚", 0.0, 4.0),
+    "stay_upright": ("身体保持直立", 0.0, 10.0),
+}
+
+
+def ask_clip_revision(clip: dict, joints_meta: dict, feedback: str) -> dict:
+    """在同一段动作上反复改关键帧：老师一句话，模型返回改过的整段 clip。
+
+    和 `ask()` 的区别：那边是「一句话从零编排」，这边是「在现有 keyframes 上
+    改」—— 所以必须把当前的 keys 原样喂进去，并要求模型返回**完整**的 clip
+    （不是补丁），服务端再用 clean_clip 校验一遍。返回 {"clip": {...}, "message": "..."}。
+    """
+    cfg = config()
+    names = [j.get("name") or f"joint{i}" for i, j in
+             enumerate((joints_meta or {}).get("joints") or [])]
+    system = (
+        "你是小鸭子机器人的动作编辑助手。老师已经有一段关键帧动作，"
+        "会连续提意见让你改，你每次都要返回**修改后的完整动作**。\n\n"
+        "动作 JSON 契约：\n"
+        '{"version":1,"name":"…","duration":秒,"loop":false,'
+        '"keys":[{"t":0.0,"joints":[14 个弧度],' '"rootPitch":弧度}]}\n'
+        f"关节顺序（14 个，绝对弧度）：{', '.join(names) or '见动作里的顺序'}\n"
+        "硬性要求：keys 按 t 升序、第一帧 t=0；duration ≥ 最后一个关键帧的 t；"
+        "只改老师说的那部分，其余尽量保持；关键帧 2–12 个即可，别为了改一点就重排全部。\n"
+        '返回 JSON：{"clip": {...完整动作...}, "message": "≤60字中文说明你改了什么"}'
+    )
+    user = json.dumps({"current": clip, "feedback": feedback}, ensure_ascii=False)
+    payload = {
+        "model": cfg["model"],
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user}],
+        "temperature": 0.3,
+        "max_tokens": 3000,
+        "response_format": {"type": "json_object"},
+        "stream": False,
+    }
+    data = _post(payload, cfg["apiKey"])
+    content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+    if not content:
+        raise RuntimeError("模型返回了空内容")
+    parsed = json.loads(_strip_fence(content))
+    out = parsed.get("clip") if isinstance(parsed, dict) else None
+    if not isinstance(out, dict):
+        raise RuntimeError("模型没有返回动作")
+    return {"clip": out, "message": str(parsed.get("message") or "")[:200]}
+
+
+def ask_reward(feedback: str, weights: dict, summary: str) -> dict:
+    """老师用一句话说「哪儿不对」，模型只改这张表里的权重。
+
+    返回 {"weights": {改动的项}, "message": "≤80 字中文说明", "why": {...}}。
+    和编排不同：这里不动动作、不动关节，只调奖惩数字 —— 训练目标由老师说了算，
+    模型做的是把一句话翻译成几项权重的增减。
+    """
+    cfg = config()
+    lines = [f"- {k}: {v[0]}，范围 {v[1]}–{v[2]}" for k, v in REWARD_TERMS.items()]
+    current = "\n".join(f"- {k}: {weights.get(k, '（默认）')}" for k in REWARD_TERMS)
+    system = (
+        "你是小鸭子机器人强化学习的助教。老师会描述训练结果哪里不对，"
+        "你只能调整下面这些奖励/惩罚的权重（单位：每步得分或扣分），不能发明新项、"
+        "不能改动作、不能改训练步数。\n\n"
+        "可用项：\n" + "\n".join(lines) + "\n\n"
+        "当前权重：\n" + current + "\n\n"
+        f"这段动作：{summary}\n\n"
+        "要求：只返回你**改动**的项（1–5 项），数值必须在范围内；"
+        "解释要具体到「为什么这项要加/减」。JSON 形状："
+        '{"weights": {"head_match": 20}, "message": "≤80字说明", '
+        '"why": {"head_match": "理由"}}'
+    )
+    payload = {
+        "model": cfg["model"],
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": feedback}],
+        "temperature": 0.3,
+        "max_tokens": 800,
+        "response_format": {"type": "json_object"},
+        "stream": False,
+    }
+    data = _post(payload, cfg["apiKey"])
+    content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+    if not content:
+        raise RuntimeError("模型返回了空内容")
+    parsed = json.loads(_strip_fence(content))
+    if not isinstance(parsed, dict):
+        raise RuntimeError("模型返回的不是 JSON 对象")
+    out = {}
+    for key, value in (parsed.get("weights") or {}).items():
+        spec = REWARD_TERMS.get(key)
+        if spec is None or not isinstance(value, (int, float)):
+            continue
+        out[key] = round(min(spec[2], max(spec[1], float(value))), 2)
+    return {"weights": out,
+            "message": str(parsed.get("message") or "")[:200],
+            "why": {k: str(v)[:120] for k, v in (parsed.get("why") or {}).items()
+                    if k in REWARD_TERMS}}
+
+
 def ask(text: str, joints_meta: dict, cards: list[dict]) -> dict:
     """一次 DeepSeek 调用，返回解析后的 JSON dict。"""
     cfg = config()

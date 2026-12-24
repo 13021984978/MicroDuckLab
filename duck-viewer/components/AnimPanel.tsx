@@ -340,6 +340,77 @@ export function AnimPanel() {
 
   // The 3D drag calls in here; a ref keeps the registered function stable
   // while it always sees the current pose/clip.
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
+  // 🛠 连续改帧：每次把当前时间轴整段喂回去，模型返回改过的整段，替换上来
+  // （未保存）。历史上的每一轮都留在对话里，方便回看是哪一句改了什么。
+  const [aiEditBusy, setAiEditBusy] = useState(false);
+  const [aiChat, setAiChat] = useState<{ role: "you" | "ai"; text: string }[]>([]);
+
+  /** ✨ 把 AI 生成的关键帧直接灌进这条时间轴：未保存，先预览，满意再 💾。 */
+  const aiGenerate = useCallback(async () => {
+    const text = aiPrompt.trim();
+    if (!text) return;
+    setAiBusy(true);
+    try {
+      const res = await fetch(`${LAB_HTTP}/ai/plan`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      const data = await res.json().catch(() => null);
+      const planClip = data?.plan?.clip;
+      if (!res.ok || !planClip?.keys?.length) {
+        throw new Error(data?.message || data?.error || "AI 没有给出可用的关键帧");
+      }
+      const keys = planClip.keys.map((k: Record<string, unknown>) => ({
+        t: Number(k.t) || 0,
+        joints: (k.joints as number[]) ?? [],
+        rootPitch: Number(k.rootPitch) || 0,
+        rootRoll: Number(k.rootRoll) || 0,
+      }));
+      setClip((c) => ({
+        ...c,
+        name: String(data.plan.name || "AI 生成").slice(0, 40),
+        duration: Number(planClip.duration) || c.duration,
+        loop: Boolean(planClip.loop),
+        keys,
+      }));
+      pushToast(`✨ 已生成 ${keys.length} 帧关键帧 —— 拖时间轴预览，满意再 💾 保存`);
+    } catch (e) {
+      pushToast(`⚠ AI 生成失败：${String((e as Error)?.message ?? e)}`);
+    } finally {
+      setAiBusy(false);
+    }
+  }, [aiPrompt]);
+
+  /** 在当前时间轴上继续改：把整段 clip 发给模型，拿回改过的整段替换上来。 */
+  const aiRevise = useCallback(async () => {
+    const text = aiPrompt.trim();
+    if (!text || aiEditBusy) return;
+    setAiPrompt("");
+    setAiChat((c) => [...c, { role: "you", text }]);
+    setAiEditBusy(true);
+    try {
+      const res = await fetch(`${LAB_HTTP}/ai/revise-clip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clip, feedback: text }),
+      });
+      const d = await res.json().catch(() => null);
+      if (!d?.ok || !d.clip) throw new Error(d?.message || `HTTP ${res.status}`);
+      setClip({ ...(d.clip as Clip) });
+      setAiChat((c) => [
+        ...c,
+        { role: "ai", text: `${d.message}（${(d.clip as Clip).keys?.length ?? 0} 帧，未保存）` },
+      ]);
+    } catch (e) {
+      setAiChat((c) => [...c, { role: "ai", text: `没改成：${String((e as Error)?.message ?? e)}` }]);
+    } finally {
+      setAiEditBusy(false);
+    }
+  }, [aiPrompt, clip, aiEditBusy]);
+
   const setJointRef = useRef(setJoint);
   useEffect(() => {
     setJointRef.current = setJoint;
@@ -860,6 +931,35 @@ export function AnimPanel() {
             />
             循环
           </label>
+        </div>
+        <div style={{ margin: "8px 0 2px" }}>
+          {aiChat.slice(-6).map((m, i) => (
+            <div key={i} style={{ fontSize: 11, lineHeight: 1.5,
+                                  color: m.role === "you" ? "#8b93a3" : "#9fb4d8" }}>
+              {m.role === "you" ? "你：" : "✨ "}{m.text}
+            </div>
+          ))}
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+            <input
+              value={aiPrompt}
+              onChange={(e) => setAiPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") (clip.keys.length ? aiRevise() : aiGenerate());
+              }}
+              placeholder={clip.keys.length ? "接着说想改哪儿，例如：张开再慢一点、中间加个停顿" : "一句话描述动作，例如：慢慢抬头、向右歪头再站直"}
+              title="回车：有动作时=继续改，空动作时=从零生成"
+              style={{ flex: 1, minWidth: 0, background: "#111520", color: "#dfe5f0",
+                       border: "1px solid #2a3140", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}
+            />
+            <button style={btn} onClick={aiGenerate} disabled={aiBusy || aiEditBusy || !aiPrompt.trim()}
+                    title="从这句话生成一段新动作（替换整条时间轴）">
+              {aiBusy ? "…" : "✨ 生成"}
+            </button>
+            <button style={btn} onClick={aiRevise} disabled={aiEditBusy || aiBusy || !aiPrompt.trim() || !clip.keys.length}
+                    title="在当前时间轴上继续改（可反复对话）">
+              {aiEditBusy ? "…" : "🛠 改"}
+            </button>
+          </div>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, justifyContent: "center", flexWrap: "wrap" }}>
           <button style={btn} onClick={() => save()} disabled={saving} title="保存到 clips/（同名覆盖）">

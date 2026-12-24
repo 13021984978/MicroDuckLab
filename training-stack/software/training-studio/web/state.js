@@ -6,6 +6,8 @@ export const CONFIG_FIELDS = [
   {key:'learning_rate',label:'学习率',min:0.000001,max:0.01,step:'any',help:'每次学习的更新步幅。建议先使用配方默认值。'},
 ];
 export const FALLBACK_DEFAULTS = {num_envs:2048,iterations:1000,save_interval:50,seed:42,learning_rate:0.001};
+export function activeRuns(state) { return Array.isArray(state?.active_run_ids)?state.active_run_ids:(state?.active_run_id?[state.active_run_id]:[]); }
+export function slotsFull(state) { return activeRuns(state).length>=(Number(state?.max_parallel_runs)||1); }
 export function defaultsFor(recipe) { return {...FALLBACK_DEFAULTS,...recipe?.defaults}; }
 export function metersToCm(value) { return value===''||value===null||value===undefined?'':Number((Number(value)*100).toFixed(6)); }
 export function cmToMeters(value) { return typeof value==='string'&&!value.trim()?'':Number((Number(value)/100).toFixed(8)); }

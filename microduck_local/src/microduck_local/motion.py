@@ -58,6 +58,9 @@ class Clip:
     # clip saved before there was a second body carries no field and is the
     # duck's; the trainer refuses to track one on the other body.
     robot: str = "microduck"
+    #: (T,) 根横滚（弧度）。老 clip 没有这个字段，给一条零向量 —— 行为与
+    #: 加横滚之前完全一致；回放/训练里暂不消费它，编辑器与 clip 契约先对齐。
+    roll: np.ndarray | None = None
 
     @property
     def num_joints(self) -> int:
@@ -114,15 +117,18 @@ def load_clip(name: str, directory: Path | None = None) -> Clip:
         raise ValueError(f"clip {name!r}: keys must carry {want} joints "
                          f"for the {robot}")
     pitches = np.array([float(k.get("rootPitch", 0.0)) for k in keys])
+    rolls = np.array([float(k.get("rootRoll", 0.0) or 0.0) for k in keys])
     duration = float(data.get("duration") or times[-1])
     n = max(int(round(duration * CONTROL_HZ)), 1)
     grid = np.arange(n) / CONTROL_HZ
     joints = np.stack([np.interp(grid, times, poses[:, j])
                        for j in range(want)], axis=1)
     pitch = np.interp(grid, times, pitches)
+    roll = np.interp(grid, times, rolls)
     return Clip(name=str(data.get("name", name)),
                 joints=joints.astype(np.float64), pitch=pitch.astype(np.float64),
-                loop=bool(data.get("loop", False)), robot=robot)
+                loop=bool(data.get("loop", False)), robot=robot,
+                roll=roll.astype(np.float64))
 
 
 def clip_joint_count(robot: str) -> int:

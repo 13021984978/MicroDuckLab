@@ -516,7 +516,11 @@ export function DrivePad({ clientRef }: { clientRef: React.RefObject<LabClient |
             {slots.map((s) => {
               const p = slotPolicy(s, policies);
               const playing = !!p && duck?.act === p.id;
-              const name = s.label || (p ? p.title || p.label : "");
+              // 显式拖上来的槽，名字以动作本身为准（旧 localStorage 里的陈旧
+              // 预置名不必迁移，这里直接纠正）；配方位仍用预置名。
+              const name = s.policy && p
+                ? (p.title || p.label || s.label)
+                : (s.label || (p ? p.title || p.label : ""));
               const hot = hoverSlot === s.n;
               return (
                 <div

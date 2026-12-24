@@ -289,5 +289,7 @@ export function rigApply(v: RigVector, pose: Pose, value: number): Pose {
     if (p.index === ROOT_SEL) rootPitch = next;
     else joints[p.index] = next;
   }
-  return { joints, rootPitch };
+  // rootRoll 原样带过去：联动滑块只动它自己那条控制，别把横滚抹掉。
+  // 没有横滚时不带这个键，返回对象与旧版逐字段一致。
+  return { joints, rootPitch, ...(pose.rootRoll ? { rootRoll: pose.rootRoll } : {}) };
 }

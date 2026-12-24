@@ -314,6 +314,11 @@ class PoseScratch:
     def clamp(self, joints: np.ndarray) -> np.ndarray:
         return np.clip(joints, self.limits[:, 0], self.limits[:, 1])
 
+    #: 这一次求解要叠加的根横滚（弧度，右手绕 +X）。`solve()`/`solve_ik()`
+    #: 进来时置位、出来时归零；`_pose` 读它，这样 IK 内部那些 `_pose` 调用
+    #: 一个都不用改签名。
+    _root_roll: float = 0.0
+
     def _pose(self, joints: np.ndarray, root_pitch: float) -> None:
         """Write a pose into `self.data` (root at the STAND keyframe's spot,
         pitched about +Y) and run forward kinematics. No grounding."""
@@ -324,6 +329,9 @@ class PoseScratch:
         half = float(root_pitch) / 2.0
         # Rotation about +Y (wxyz) — the sign convention the editor documents:
         # NEGATIVE = lean back.
+        # 只绕 +Y 俯仰。曾经这里还叠过一个「根横滚」四元数，但那个调节已经从
+        # 编辑器移除；而且它会把身体压到大量接触上（nefc 超出 mjModel 预分配），
+        # MuJoCo 直接 FatalError 把进程带走 —— 功能没人用，风险是整台实验室掉线。
         d.qpos[3:7] = [np.cos(half), 0.0, np.sin(half), 0.0]
         self.mj.mj_forward(self.model, d)
 
@@ -376,8 +384,9 @@ class PoseScratch:
                 for b in range(self.model.nbody)]
 
     def solve(self, joints: np.ndarray, root_pitch: float = 0.0,
-              ground: bool = True) -> list[list[float]]:
+              ground: bool = True, root_roll: float = 0.0) -> list[list[float]]:
         """Forward kinematics for an authored pose → the WS frame's body payload."""
+        self._root_roll = float(root_roll or 0.0)
         self._pose(joints, root_pitch)
         if ground:
             self._ground()
@@ -444,8 +453,11 @@ class PoseScratch:
 
     def solve_ik(self, joints: np.ndarray, root_pitch: float,
                  targets: dict[str, IkTarget], pins: tuple[str, ...] = (),
-                 ground: bool = True, iters: int | None = None) -> IkResult:
+                 ground: bool = True, iters: int | None = None,
+                 root_roll: float = 0.0) -> IkResult:
         """Joint angles that put each effector at its target.
+
+        `root_roll` 是叠加在俯仰上的根横滚（弧度，右手绕 +X）。
 
         Damped least squares (Levenberg–Marquardt on the task Jacobian): each
         iteration stacks every target's position error (and, for `level`

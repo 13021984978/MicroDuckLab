@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -77,6 +78,21 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _tree_bytes(path):
+    """目录占用的字节数（删之前先量，删完就无从知道了）。"""
+    total = 0
+    path = Path(path)
+    if not path.exists():
+        return 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += (Path(root) / name).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
 def atomic_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -93,9 +109,12 @@ def atomic_json(path, data):
 
 
 class StudioService:
-    def __init__(self, state_dir, training_root, demo=False, demo_interval=0.45):
+    def __init__(self, state_dir, training_root, demo=False, demo_interval=0.45, max_parallel_runs=1):
+        if isinstance(max_parallel_runs, bool) or not isinstance(max_parallel_runs, int) or not 1 <= max_parallel_runs <= 64:
+            raise StudioError("并行训练数必须是 1–64 的整数")
         self.state_dir = Path(state_dir).resolve()
         self.training_root = Path(training_root).resolve()
+        self.max_parallel_runs = max_parallel_runs
         self.tracks = TrackStore(self.state_dir / "tracks")
         self.mode = "demo" if demo else "real"
         self.demo_interval = demo_interval
@@ -109,7 +128,7 @@ class StudioService:
         self._checkpoint_observations = {}
         self._process_locks = {}
         self._leader_watchers = {}
-        self._active = None
+        self._active = set()
         self._live = None
         self._closing = False
         self._resource_monitor = ResourceMonitor(mode=self.mode)
@@ -183,7 +202,9 @@ class StudioService:
                     "lab_training": self.lab_training(),
                     "pretrained_models": pretrained_models(), "tracks": self.list_tracks(),
                     "runs": [self._public(r) for r in sorted(self._runs.values(), key=lambda r: r["created_at"], reverse=True)],
-                    "active_run_id": self._active}
+                    "active_run_id": min(self._active) if self._active else None,
+                    "active_run_ids": sorted(self._active),
+                    "max_parallel_runs": self.max_parallel_runs}
 
     def list_tracks(self):
         with self._condition:
@@ -210,6 +231,89 @@ class StudioService:
         # Runs keep their own copy of track.json, so removing a library entry
         # cannot break an existing experiment.
         return self.tracks.delete(track_id)
+
+    def delete_run(self, run_id):
+        """删除一次训练记录：记录目录 + 它独占的引擎产物目录。
+
+        正在跑、正在被实时查看的记录直接拒绝——删掉目录而子进程还在写，
+        下一个 tick 就会把一条坏记录重新写回来。模型（model_*.pt）其实在引擎的
+        `logs/rsl_rl/<实验>/<时间戳>/` 下，所以连同它一起删；但只删**没有别的记录
+        引用**的那一份：续训任务的检查点指向上一次训练的目录，删父记录不能顺手
+        把仍在被引用的目录带走。
+        """
+        with self._condition:
+            run = self._get(run_id)
+            if run_id in self._active or self._children.get(run_id) is not None:
+                raise StudioError("这次训练还在跑：先停止，再删除记录", 409)
+            if self._live and self._live.get("run_id") == run_id:
+                raise StudioError("这条记录正被实时查看占用：先停止查看", 409)
+            owned = self._owned_engine_dirs(run_id)
+            path = self._run_dir(run_id)
+            self._runs.pop(run_id, None)
+            self._children.pop(run_id, None)
+            freed = 0
+            for target in (path, *owned):
+                freed += _tree_bytes(target)
+                try:
+                    shutil.rmtree(target)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    # 删不掉就把记录放回索引：索引和磁盘不能各说各话。
+                    self._runs[run_id] = run
+                    raise StudioError(f"删除失败：{exc}", 409) from exc
+            return {"id": run_id, "name": run.get("name"), "freed_bytes": freed,
+                    "engine_dirs": [str(p) for p in owned]}
+
+    def _owned_engine_dirs(self, run_id):
+        """这次记录独占、且位于 training_root/logs 下的引擎目录。"""
+        run = self._runs.get(run_id) or {}
+        mine = {Path(c["engine_path"]).parent for c in run.get("checkpoints") or []
+                if isinstance(c.get("engine_path"), str) and c["engine_path"]}
+        if not mine:
+            return []
+        logs_root = (self.training_root / "logs").resolve()
+        others = set()
+        for other_id, other in self._runs.items():
+            if other_id == run_id:
+                continue
+            for c in other.get("checkpoints") or []:
+                if isinstance(c.get("engine_path"), str) and c["engine_path"]:
+                    others.add(Path(c["engine_path"]).parent.resolve())
+        out = []
+        for path in mine:
+            resolved = path.resolve()
+            if resolved in others:
+                continue
+            if resolved == logs_root or logs_root not in resolved.parents:
+                continue
+            out.append(resolved)
+        return out
+
+
+    def _publish_to_lab(self, run, policy, iteration):
+        """把导出的 ONNX 复制进鸭子实验室的策略库（`microduck/policies/trained/`）。
+
+        课堂里学生在训练台训完，回到 /lab/ 的策略库就该看到这只鸭子 —— 而且
+        是**全班可见**：策略库读的是目录，不按座位过滤，别人的模型你也看得到、
+        能拖到鸭子上、也能导出。目录不存在就跳过（训练台可以单独部署）。
+        `DUCK_LAB_POLICIES_DIR` 可覆盖位置。
+        """
+        try:
+            root = Path(os.environ.get("DUCK_LAB_POLICIES_DIR")
+                        or Path(__file__).resolve().parents[4] / "microduck" / "policies" / "trained")
+            if not root.is_dir():
+                return None
+            stem = re.sub(r"[^\w\-]+", "_",
+                          f"{run.get('experiment_name') or 'studio'}_{run['id'][:6]}_i{iteration}").strip("_")
+            dest = root / f"{stem}.onnx"
+            shutil.copyfile(policy, dest)
+            self._log(run, f"已同步进鸭子实验室策略库：{dest.name}")
+            return dest
+        except OSError as exc:
+            # 同步失败不能连带把导出判死：zip 已经写完了，学生还能下载。
+            self._log(run, f"同步进实验室失败（导出仍可用）：{exc}")
+            return None
 
     def _port_open(self, port):
         # Plain TCP probes make the websocket server log handshake errors, so ask
@@ -362,8 +466,10 @@ class StudioService:
     def _ensure_available(self):
         if self._closing:
             raise StudioError("服务正在关闭", 409)
-        if self._active is not None:
-            raise StudioError("已有任务占用训练资源；暂停任务仍占用资源。", 409)
+        if len(self._active) >= self.max_parallel_runs:
+            if self.max_parallel_runs == 1:
+                raise StudioError("已有任务占用训练资源；暂停任务仍占用资源。", 409)
+            raise StudioError(f"并行训练位已满（{len(self._active)}/{self.max_parallel_runs}）；等一个任务结束或提高并行训练数。", 409)
 
     def create_run(self, payload, *, parent=None, checkpoint=None):
         if not isinstance(payload, dict) or set(payload) - {"name", "recipe_id", "kind", "config", "profile", "skill", "track_id"}:
@@ -432,7 +538,7 @@ class StudioService:
                 argv = build_train_argv(run, self.training_root, checkpoint.get("engine_path") if checkpoint else None)
                 cwd = self.training_root
             self._runs[run_id] = run
-            self._active = run_id
+            self._active.add(run_id)
             self._save(run)
             try:
                 child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -441,7 +547,7 @@ class StudioService:
                                          env=runtime_environment())
             except OSError as exc:
                 run.update(status="failed", phase="启动失败", error=str(exc))
-                self._active = None
+                self._active.discard(run_id)
                 self._save(run)
                 raise StudioError("启动训练进程失败", 409, str(exc)) from None
             self._children[run_id] = child
@@ -565,6 +671,41 @@ class StudioService:
                                                 "engine_path": str(path.resolve())})
                     known.add(checkpoint_id)
         run["checkpoints"].sort(key=lambda c: c["iteration"])
+        # 引擎训练结束时会在同一个目录落一份 <时间戳>.onnx（无需 scripts/export.py）。
+        # 抄进鸭子实验室的策略库，全班回 /lab/ 就能看到这只鸭子 —— 学生的模型
+        # 不只留在训练台的记录里。
+        if complete:
+            self._publish_engine_onnx(run, folder)
+
+
+    def _publish_engine_onnx(self, run, folder):
+        """把引擎产出的 ONNX 同步进实验室策略库（每个 run 只同步一次）。"""
+        try:
+            onnx_files = [p for p in Path(folder).glob("*.onnx") if p.is_file() and p.stat().st_size]
+        except OSError:
+            return None
+        if not onnx_files:
+            return None
+        newest = max(onnx_files, key=lambda p: p.stat().st_mtime)
+        if run.get("published_onnx") == newest.name:
+            return None
+        root = Path(os.environ.get("DUCK_LAB_POLICIES_DIR")
+                    or Path(__file__).resolve().parents[4] / "microduck" / "policies" / "trained")
+        if not root.is_dir():
+            return None
+        stem = re.sub(r"[^\w\-]+", "_",
+                      f"{run.get('experiment_name') or 'studio'}_{run['id'][:6]}").strip("_")
+        dest = root / f"{stem}.onnx"
+        try:
+            if dest.resolve() == newest.resolve():
+                return None
+            shutil.copyfile(newest, dest)
+        except OSError as exc:
+            self._log(run, f"同步进实验室失败（训练记录不受影响）：{exc}")
+            return None
+        run["published_onnx"] = newest.name
+        self._log(run, f"已同步进鸭子实验室策略库：{dest.name}")
+        return dest
 
     @staticmethod
     def _complete_checkpoint(path):
@@ -616,8 +757,7 @@ class StudioService:
                     run.update(status="failed", phase="子进程失败", error=f"训练进程退出码 {code}，请查看日志。")
                 self._save(run)
                 self._children.pop(run_id, None)
-                if self._active == run_id:
-                    self._active = None
+                self._active.discard(run_id)
                 self._condition.notify_all()
         except Exception as exc:
             with self._condition:
@@ -628,8 +768,7 @@ class StudioService:
             self._terminate(child)
             with self._condition:
                 self._children.pop(run_id, None)
-                if self._active == run_id:
-                    self._active = None
+                self._active.discard(run_id)
                 self._save(run)
                 self._condition.notify_all()
         finally:
@@ -977,8 +1116,7 @@ class StudioService:
             child = self._children.get(run_id)
             operation.update(status="failed", error="已手动中止", completed_at=now())
             self._log(run, f"{operation.get('kind')} 已手动中止。")
-            if self._active == run_id:
-                self._active = None
+            self._active.discard(run_id)
             self._save(run)
         if child is not None:
             self._terminate(child)
@@ -1009,7 +1147,7 @@ class StudioService:
             if self.mode == "real" and not self._environment["ready"]:
                 raise StudioError("真实训练环境未就绪", 409)
             run["operation"] = {"status": "running", "kind": kind, "checkpoint_id": checkpoint["id"], "started_at": now()}
-            self._active = run_id
+            self._active.add(run_id)
             self._save(run)
             thread = threading.Thread(target=self._operation, args=(run_id, kind, copy.deepcopy(checkpoint)), daemon=True)
             self._operation_threads[run_id] = thread
@@ -1129,6 +1267,7 @@ class StudioService:
                     provenance["checkpoint_sha256"] = self._sha256(Path(checkpoint["engine_path"]))
                     provenance["policy_sha256"] = self._sha256(policy)
                     provenance["policy_size_bytes"] = policy.stat().st_size
+                    self._publish_to_lab(run, policy, checkpoint.get("iteration", 0))
                 else:
                     provenance["warning"] = "DEMO：仅配置、档案和文本检查点；没有 PT/ONNX 权重，不可部署。"
                 relative = f"exports/{suffix}/{'demo-records' if self.mode == 'demo' else 'policy-bundle'}.zip"
@@ -1224,8 +1363,7 @@ class StudioService:
                 self._log(run, f"{kind} 失败：{exc}")
         finally:
             with self._condition:
-                if self._active == run_id:
-                    self._active = None
+                self._active.discard(run_id)
                 self._save(run)
                 self._condition.notify_all()
 

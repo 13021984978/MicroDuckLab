@@ -159,6 +159,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import gzip
+import hashlib
+
+try:                                    # brotli is optional: gzip alone works
+    import brotli
+except ImportError:                     # 2.98 MB -> 2.12 MB is nice, not vital
+    brotli = None
 import io
 import json
 import math
@@ -341,8 +348,44 @@ BASE_ENVS = int(os.environ.get("MICRODUCK_BASE_ENVS") or 32)
 #: throughput away costs reward-per-step, not just wall-clock.
 ENVS_PER_CORE = 7.0
 TRAINER_CORE_SHARE = 2.0 / 3.0
-#: Never fewer than this for a job: a handful of envs is not a training run.
-MIN_JOB_ENVS = 8
+#: Never fewer than this for a job: a handful of envs is not a training run —
+#: eight is the shipped floor. A classroom that wants EVERY seat to hold a job
+#: at once has to go below it (14 seats × 8 envs is 112 envs, which is 11 cores
+#: of MuJoCo stepping); the knob is here so the trade is explicit rather than a
+#: code edit. Lowering it makes each job slower per wall-clock second, not
+#: cheaper in total — the compute is conserved, it is only shared differently.
+MIN_JOB_ENVS = int(os.environ.get("MICRODUCK_MIN_JOB_ENVS") or 8)
+#: RAM a new training job will actually need — measured, not guessed. Each job
+#: forks its own Python that imports torch, so the cost is ~1.2 GB almost
+#: regardless of how many envs it runs (2026-12-18: nine jobs took 10.8 GB of
+#: this box's 15 GB; the tenth was OOM-killed and took the whole classroom with
+#: it, because the trainer's memory is the server's memory). Refusing one job is
+#: survivable; losing the server mid-lesson is not.
+JOB_RAM_MB = int(os.environ.get("MICRODUCK_JOB_RAM_MB") or 1250)
+#: Headroom the box keeps for itself (the 50 Hz loop, the viewer's HTTP, the
+#: page cache it needs to not thrash). Raised to 2 GB after two OOM kills: the
+#: free-memory reading is a floor, not a ceiling — sixteen browsers receiving
+#: frames at once spike far above it for a second or two.
+RAM_RESERVE_MB = int(os.environ.get("MICRODUCK_RAM_RESERVE_MB") or 1100)
+
+
+def max_jobs() -> int:
+    """How many trainers this box may hold at once, from its TOTAL memory.
+
+    A floor next to the free-memory check in /teach, because that check samples
+    an instant and the kill comes from a peak: eight jobs of 1.3 GB looked fine
+    on the free reading right up until the ninth frame burst. Derived from the
+    machine, so a bigger box raises the ceiling by itself (a 32 GB classroom
+    takes fourteen, this 15 GB one takes eight).
+    """
+    total_mb = psutil.virtual_memory().total // (1024 * 1024)
+    return max(1, int((total_mb - RAM_RESERVE_MB - 1500) // JOB_RAM_MB))
+
+#: How many slots a new job assumes it is sharing the machine with. 1 = the old
+#: behaviour (take everything left). Larger values leave room for the seats that
+#: have not pressed the button yet: with 8 the first job takes 32//8 = 4 envs
+#: and fourteen seats still fit in a 32-env budget.
+FAIR_DIV = max(1, int(os.environ.get("MICRODUCK_FAIR_DIV") or 1))
 
 
 def env_budget() -> int:
@@ -360,6 +403,9 @@ RECOMMENDED_HELPERS = MAX_HELPERS
 # watching"; the ceiling stops a typo — 40 instead of 4 in the millions
 # field — from turning into an overnight run on someone's laptop.
 MIN_STEP_BUDGET = 100_000
+#: 没选过步数时，第一次开训的默认值。课堂要的是「十几分钟能看到动作变了」，
+#: 配方自带的 200–300 万步是给离线长跑的；想跑长由面板里的「练习步数」改。
+DEFAULT_STEP_BUDGET = 1_000_000
 MAX_STEP_BUDGET = 40_000_000
 
 
@@ -1864,9 +1910,31 @@ def discover_policies(me: int | None = None) -> list[dict]:
         # mtime descending, name as the tiebreak so the order is stable.
         runs.sort(key=lambda r: (-(_run_mtime(r) or 0.0), r.name))
         for run in runs:
-            if (run / "policy.onnx").exists():
-                entry = {"id": f"run:{run.name}", "label": run.name,
-                         "group": "runs", "path": str(run / "policy.onnx"),
+            # 跑完的用 policy.onnx；中途停掉的只有 live.onnx（最新快照）—— 那也是
+            # 一个能跑的 ONNX，标成「未完成」放进列表。之前只认 policy.onnx，
+            # 于是「练到一半停下来」的模型在策略库里根本看不到，学生以为丢了。
+            policy_file = run / "policy.onnx"
+            partial = False
+            if not policy_file.exists():
+                live = run / "live.onnx"
+                if live.exists():
+                    policy_file, partial = live, True
+            if policy_file.exists():
+                # 显示名用「动作名 + 短 id」：目录名是 teach-imitate-鞠躬-d91a41，
+                # 直接摆出来学生分不清哪条是哪条；id 仍然是完整目录名。
+                shown = run.name
+                for_prefix = run.name[len("teach-"):] if run.name.startswith("teach-") else run.name
+                parts = for_prefix.rsplit("-", 1)
+                if len(parts) == 2 and len(parts[1]) == 6:
+                    body = parts[0]
+                    for beh in ("imitate-", "stand-", "kick_right-", "getup-"):
+                        if body.startswith(beh):
+                            body = body[len(beh):]
+                            break
+                    if body:
+                        shown = f"{body} · {parts[1]}"
+                entry = {"id": f"run:{run.name}", "label": shown,
+                         "group": "runs", "path": str(policy_file),
                          "robot": policy_robot(run),
                          "mtime": _run_mtime(run),
                          "sizeBytes": _run_size(run)}
@@ -1874,6 +1942,10 @@ def discover_policies(me: int | None = None) -> list[dict]:
                 # seats — U03 must be able to see that U07's run is U07's
                 # before dropping it on a duck or exporting it. Runs trained
                 # before seats existed have no owner.json: seat None, no chip.
+                if partial:
+                    # UI 用这个字段说清楚：能拖、能预览，但还没练完。
+                    entry["partial"] = True
+                    entry["label"] = f"{entry['label']}（未完成）"
                 owner_seat = run_owner(run)
                 if owner_seat is not None:
                     entry["seat"] = owner_seat
@@ -1924,7 +1996,8 @@ def discover_policies(me: int | None = None) -> list[dict]:
 # purpose (same reasoning as clip_path): the string selects a DIRECTORY TREE to
 # erase, so no separators, no leading dot, nothing that could climb out of
 # runs/.
-RUN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+RUN_NAME_RE = re.compile(r"^[\w][\w.\-]{0,95}$")   # \w 含中日韩：鞠躬、磕头这类动作名
+                                                     # 之前只允许 ASCII，中文名 run 连删除都被拒
 
 
 _EXPORTING: set[str] = set()
@@ -2017,8 +2090,9 @@ def run_dir(name: str) -> Path:
     trainer's --init-from. No real run name ends in one (all 373 on disk
     validate identically either way), so this only ever rejects more."""
     if not isinstance(name, str) or not RUN_NAME_RE.fullmatch(name) or ".." in name:
-        raise ValueError("run name must be 1-96 chars of letters, digits, dot, "
-                         "dash or underscore, starting alphanumeric")
+        raise ValueError("run name must be 1-96 chars of letters, digits, "
+                         "Chinese/Japanese/Korean, dot, dash or underscore, "
+                         "starting alphanumeric")
     return RUNS_DIR / name
 
 
@@ -2398,8 +2472,11 @@ class TrainingJob:
         unknown_env_keys(self.extra_env)
         clip_slug = ""
         if (extra_env or {}).get("MICRODUCK_CLIP"):
-            clip_slug = "-" + re.sub(r"[^a-zA-Z0-9]+", "_",
-                                     extra_env["MICRODUCK_CLIP"])[:24].strip("_")
+            # `\w` 在 Python 3 里包含中日韩字符：以前只允许 [a-zA-Z0-9]，于是
+            # 中文动作名（鞠躬、磕头…）统统被删成空串，run 目录变成
+            # teach-imitate--a1b2c3 —— 策略库里全是这种名字，谁也认不出哪次是哪次。
+            clip_slug = "-" + re.sub(r"[^\w]+", "_", extra_env["MICRODUCK_CLIP"],
+                                     flags=re.UNICODE)[:24].strip("_")
         base = f"teach-{behavior_id}{clip_slug}-{uuid.uuid4().hex[:6]}"
         curriculum = tuple(self.behavior.curriculum)
         # An explicit initFrom is the user fine-tuning an EXISTING run —
@@ -2767,7 +2844,7 @@ class TrainingJob:
                 # job — "Perform “g1-front-kick”" is the name the person
                 # watching it saw, so it is the name the palette should keep.
                 env={**os.environ, "MICRODUCK_RUN_TITLE": self.display_title(),
-                     **self._job_env()})
+                     **TRAINER_THREAD_CAPS, **self._job_env()})
         cmd = [sys.executable, "-m", "microduck_local.train_behavior",
                self.behavior.id, "--run-name", self.run_name,
                "--envs", str(self.envs), "--steps", str(self.total_steps),
@@ -2787,7 +2864,8 @@ class TrainingJob:
         # environment — the trainer itself stays curriculum-agnostic.
         return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
                                 cwd=str(Path(__file__).resolve().parents[2]),
-                                env={**os.environ, **self._job_env()})
+                                env={**os.environ, **TRAINER_THREAD_CAPS,
+                                     **self._job_env()})
 
     def _wrote_terminal_record(self) -> bool:
         """Did this stage write the `{"done": true}` line `train.py` emits last?
@@ -3729,6 +3807,20 @@ class StageWeightsReq(BaseModel):
     stageWeights: dict[str, dict[str, float]]
 
 
+class AiReviseReq(BaseModel):
+    """POST /ai/revise-clip — 当前动作（inline 或磁盘上的名字）+ 一句话。"""
+    clip: dict | None = None
+    name: str | None = None
+    feedback: str
+
+
+class AiTuneReq(BaseModel):
+    """POST /ai/tune-recipe — 动作名 + 老师的一句话 + 当前权重。"""
+    clip: str
+    feedback: str
+    weights: dict[str, float] | None = None
+
+
 class AiPlanReq(BaseModel):
     """POST /ai/plan — one sentence of Chinese, nothing else. `robot` is
     validated against the same list the clip validator uses.
@@ -3891,6 +3983,13 @@ teach_suggestions = lab_robots.teach_suggestions
 imitation_behavior = lab_robots.imitation_behavior
 
 
+#: 每个 trainer 一个 BLAS 线程。torch 默认按核数开线程，N 个任务就是 N×核数
+#: 个线程一起和 50 Hz 主循环抢那 4 个核——实测 6 个任务时课堂掉到 0.4 fps。
+#: trainer 的 PPO 更新只是个小 MLP，一个线程够用；真正要并行的是
+#: SubprocVecEnv 里的物理步进，那不是 BLAS 线程。
+TRAINER_THREAD_CAPS = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+                       "OPENBLAS_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"}
+
 class LabState:
     def __init__(self, ducks: list[Duck]):
         self.ducks = ducks
@@ -3906,6 +4005,10 @@ class LabState:
         # 时 sendBeacon 的 /logout 认这个 id，刷新时旧页面的迟到通知不会误踢
         # 新页面刚占上的座位。
         self.sock_cid: dict[WebSocket, str] = {}
+        #: 每条 WS 上一帧还没发完就记在这里。广播遇到它们就跳过这一帧，而不是
+        #: 等它——这个循环同时还在推进物理，一个学生的跨境链路慢一点，以前会把
+        #: 全班一起卡住（实测症状：拖一下鸭子，十几秒后才动）。
+        self.sending: set[WebSocket] = set()
         self.override: np.ndarray | None = None
         self.override_until = 0.0
         # 遥控: duck id -> {"cmd": (3,), "until": monotonic, "seat": int|None}.
@@ -5453,9 +5556,16 @@ MAX_CLIP_KEYS = 512
 MAX_CLIP_DURATION_S = 120.0
 
 
+class RecipeFromClipReq(BaseModel):
+    """POST /recipe/from-clip — 给一段动作取名（clips/ 下的 clip）。"""
+    clip: str
+
+
 class PoseReq(BaseModel):
     joints: list[float]
     rootPitch: float = 0.0
+    #: 根横滚（弧度，右手绕 +X）：躯干侧倾。编辑器「trunk」栏的第二条滑块。
+    rootRoll: float = 0.0
     # Drop the pose so its lowest point sits where the standing pose's does —
     # a crouch then plants its feet instead of floating with the trunk pinned.
     # Presentation only: the clip contract carries joints + rootPitch, and the
@@ -5483,6 +5593,7 @@ class IkReq(BaseModel):
     at its target, every OTHER foot pinned where the input pose has it."""
     joints: list[float]
     rootPitch: float = 0.0
+    rootRoll: float = 0.0
     ground: bool = True
     targets: dict[str, IkTargetReq]
     # Effector ids to hold at their current world position while the targets
@@ -5493,6 +5604,13 @@ class IkReq(BaseModel):
 def robot_of(robot: str | None) -> str:
     """The robot id a `?robot=` query names — the duck when it names none."""
     return "microduck" if not robot or robot in ("duck", "microduck") else robot
+
+
+#: MuJoCo 的 mjData 不是线程安全的：一个教室十几个人同时拖关节时，多个 /pose
+#: 会并发跑在同一个 scratch 上，nefc 计数被互相踩坏 →
+#: `FatalError: mj_makeConstraint: nefc under-allocation` → 进程退出。
+#: 一次 FK 约 0.2ms、IK 约 1ms，串行化的代价可以忽略，换来的是不崩。
+POSE_LOCK = threading.RLock()
 
 
 def scratch_for(robot: str | None) -> PoseScratch:
@@ -6014,6 +6132,78 @@ class LabApiAlias:
         await self.app(scope, receive, send)
 
 
+def _rounded_scene(scene: dict) -> dict:
+    """Mesh vertices rounded to 0.01 mm, in place.
+
+    The dumps carry float32 noise — `-0.0005000000237487257`, twenty characters
+    for a coordinate that came out of a model in millimetres. Rounding to five
+    decimals is invisible on a 25 cm robot and takes the duck's JSON from
+    20.1 MB to 11.1 MB, which gzip/brotli turn into 2.41/2.12 MB instead of
+    2.98 MB. Cheap, and the viewer needs no change: same shape, same numbers,
+    fewer characters.
+    """
+    for mesh in scene.get("meshes") or ():
+        v = mesh.get("v")
+        if v:
+            mesh["v"] = [round(x, 5) for x in v]
+    return scene
+
+
+#: A frame that a socket will not accept within this many seconds is a dead
+#: connection, not a slow one: frames are ~2 KB of latest-wins state, so
+#: anything still stuck after five of them is gone (half-open TCP, a laptop
+#: closed mid-frame). Kept under DRIVE_LOST_S=10 so the sender frees a seat
+#: before the drive watchdog has to.
+FRAME_SEND_TIMEOUT_S = 5.0
+
+#: Requests slower than this land in the log (`[slow] GET /path 1234ms`). The
+#: classroom reports delays in tens of seconds; without a number in the log
+#: there is no way to tell a slow origin from a slow last mile.
+SLOW_REQUEST_MS = 1500.0
+
+
+class SceneCache:
+    """`GET /scene` as wire bytes, encoded once per body.
+
+    The duck's dump is 20 MB of millimetre-int mesh vertices; gzip is what
+    makes it a classroom page at all (2.9 MB), but encoding costs ~9 s of CPU
+    and the result is identical for every seat. Recomputing it per request
+    meant 16 students joining together paid 16 encodes on one core, and every
+    reload paid another 2.9 MB. So the bytes are built here, the ETag lets a
+    reload answer 304, and `warm` moves the one encode off the first student's
+    clock.
+    """
+
+    def __init__(self, fetch):
+        self._fetch = fetch                      # robot key -> the scene dict
+        self._lock = threading.Lock()
+        self._built: dict[str, tuple[bytes, dict[str, bytes], str]] = {}
+
+    def get(self, robot: str) -> tuple[bytes, dict[str, bytes], str]:
+        """`(json, {encoding: bytes}, etag)` for `robot`, built on first ask."""
+        hit = self._built.get(robot)
+        if hit is not None:
+            return hit
+        with self._lock:                         # one encode even under a
+            hit = self._built.get(robot)         # simultaneous first ask
+            if hit is None:
+                # Compact separators: the default ", " / ": " adds
+                # 2 MB to a 20 MB dump, and gzip does not give it back.
+                raw = json.dumps(self._fetch(robot),
+                                 separators=(",", ":")).encode()
+                encodings = {"gzip": gzip.compress(raw, 6)}
+                if brotli is not None:            # ~12 % under gzip on this dump
+                    encodings["br"] = brotli.compress(raw, quality=5)
+                hit = (raw, encodings, hashlib.sha256(raw).hexdigest()[:16])
+                self._built[robot] = hit
+            return hit
+
+    def warm(self, robot: str) -> None:
+        """Encode in the background so the first student does not wait."""
+        threading.Thread(target=self.get, args=(robot,),
+                         name=f"scene-warm-{robot}", daemon=True).start()
+
+
 def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
     scene = extract_scene()
     st = LabState(ducks)
@@ -6127,7 +6317,23 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
     @app.middleware("http")
     async def _stamp_request(request, call_next):
         app.state.last_request = time.monotonic()
-        return await call_next(request)
+        started = app.state.last_request
+        resp = await call_next(request)
+        # The HTML shell must not come out of a browser cache. It names its JS
+        # chunks by content hash and a rebuild renames them, so a cached shell
+        # asks for chunks that no longer exist (404), the bundle never boots and
+        # the stage stays empty — which is what the 2026-12-18 rebuild did to a
+        # classroom. Chunk files keep their own long cache; only the shell is
+        # told to revalidate.
+        if resp.headers.get("content-type", "").startswith("text/html"):
+            resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+        # A classroom reports "it takes ten seconds" and the log says nothing,
+        # so the slow ones are written down here: path and milliseconds only,
+        # above a threshold that leaves normal frames and scene hits out.
+        took = (time.monotonic() - started) * 1000.0
+        if took > SLOW_REQUEST_MS:
+            print(f"[slow] {request.method} {request.url.path} {took:.0f}ms", flush=True)
+        return resp
     app.add_middleware(GZipMiddleware, minimum_size=1024)
     # `/labapi/...` -> `/...`, so the exported page talks to the lab it was
     # served from. Added AFTER the stamp middleware so nothing else has to
@@ -6168,8 +6374,17 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
     # lifespan starts its loop.
     world = mount_world(app, load_infer=load_policy_infer, origin_allowed=origin_allowed)
 
+    def _scene_for(robot: str):
+        """The scene dict of a roster body, by KEY (aliases already resolved)."""
+        if robot == "microduck":
+            return _rounded_scene(scene)
+        return _rounded_scene(lab_robots.robot_scene(robot))
+
+    scenes = SceneCache(_scene_for)
+    scenes.warm("microduck")                     # 9 s, off the first student
+
     @app.get("/scene")
-    def get_scene(robot: str = "microduck") -> dict:
+    def get_scene(request: Request, robot: str = "microduck") -> Response:
         """Visual meshes for a body in the roster.
 
         The duck's scene is precompiled at startup; every other body builds
@@ -6177,17 +6392,111 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
         dump is ~21 MB of millimetre ints, MARS's is 9 meshes of STL, a
         Menagerie model's is whatever its visual group holds).
 
+        Answers BYTES rather than a dict so the 2.9 MB gzip copy is built once
+        per body (see `SceneCache`) instead of once per seat, and carries an
+        ETag so a reload is a 304 instead of another 2.9 MB. `Vary` is not
+        decoration: the same URL answers gzip to a browser and 20 MB of raw
+        JSON to a client that cannot inflate, and a cache must not confuse the
+        two.
+
         The 404 carries the SETUP HINT, because "unknown robot" and "you have
         not downloaded it yet" are different problems and the palette's ⤓
         button is the answer to only one of them."""
-        if robot in ("", "microduck", "duck"):
-            return scene
+        key = "microduck" if robot in ("", "microduck", "duck") else robot
         try:
-            return lab_robots.robot_scene(robot)
+            raw, encodings, etag = scenes.get(key)
         except FileNotFoundError as e:              # known body, no assets
             raise HTTPException(404, str(e))
         except KeyError:
             raise HTTPException(404, f"unknown robot {robot!r}")
+        quoted = f'"{etag}"'
+        headers = {"ETag": quoted, "Cache-Control": "public, max-age=86400",
+                   "Vary": "Accept-Encoding"}
+        if quoted in (request.headers.get("if-none-match") or ""):
+            return Response(status_code=304, headers=headers)
+        accept = (request.headers.get("accept-encoding") or "").lower()
+        for encoding in ("br", "gzip"):          # browsers accept br; curl may not
+            if encoding in encodings and encoding in accept:
+                headers["Content-Encoding"] = encoding
+                return Response(encodings[encoding], media_type="application/json",
+                                headers=headers)
+        return Response(raw, media_type="application/json", headers=headers)
+
+    @app.post("/recipe/from-clip")
+    def recipe_from_clip(req: RecipeFromClipReq) -> dict:
+        """给一段动作反推一份训练配方（imitate 的奖惩权重）。
+
+        动作本身就把答案写好了：头在动还是腿在动、俯仰翻不翻、是循环还是一锤子、
+        动得快不快。这里把这几件事量出来，映射到 imitate 已有的奖惩项上，权重随
+        动作走，而不是永远用「摇头」那套默认值。`why` 逐项说明为什么给这个数。
+        """
+        try:
+            clip = motion_mod.load_clip(req.clip)
+        except FileNotFoundError:
+            raise HTTPException(404, f"no clip named “{req.clip}”")
+        except (ValueError, KeyError) as e:
+            raise HTTPException(422, str(e))
+        from .contract import HEAD_JOINT_IDS, LEG_JOINT_IDS
+        J = np.asarray(clip.joints, dtype=np.float64)
+        head = J[:, HEAD_JOINT_IDS]
+        legs = J[:, LEG_JOINT_IDS]
+        head_amp = float(np.abs(head.max(axis=0) - head.min(axis=0)).mean())
+        leg_amp = float(np.abs(legs.max(axis=0) - legs.min(axis=0)).mean())
+        pitch_rng = float(clip.pitch.max() - clip.pitch.min()) if clip.steps else 0.0
+        speed = float(np.abs(np.diff(J, axis=0)).mean()) if clip.steps > 1 else 0.0
+        weights = {
+            "pose_match": 2.0, "head_match": 14.0, "rotation_match": 0.5,
+            "on_feet": 10.0, "stay_upright": 3.0, "no_slip": 1.0, "no_spin": 0.6,
+            "gentle_head": 1.5, "soft_landings": 1.0, "no_limit_parking": 1.2,
+            "save_energy": 0.3, "smooth_moves": 0.6, "jitter": 1.0,
+            "stick_it": 0.0, "travel": 0.0,
+        }
+        why = {}
+        if head_amp > 2.0 * max(leg_amp, 1e-6):
+            weights.update(head_match=18.0, pose_match=1.2, on_feet=12.0)
+            why["head_match"] = f"头动得比腿多（{head_amp:.2f} vs {leg_amp:.2f} rad）"
+        elif leg_amp > 2.0 * max(head_amp, 1e-6):
+            weights.update(pose_match=3.0, on_feet=8.0, no_slip=1.4)
+            why["pose_match"] = f"腿动得比头多（{leg_amp:.2f} vs {head_amp:.2f} rad）"
+        if pitch_rng > 1.0:
+            weights.update(stick_it=6.0, on_feet=4.0, gentle_head=2.5, head_match=8.0)
+            why["stick_it"] = f"俯仰摆了 {pitch_rng:.1f} rad，落地站稳单独给分"
+            why["gentle_head"] = "翻滚动作容易磕头，磕碰惩罚加重"
+        if clip.loop:
+            weights["on_feet"] = max(weights["on_feet"], 10.0)
+            if leg_amp > 0.5:
+                weights["travel"] = 1.5
+                why["travel"] = "循环动作且腿部幅度大，鼓励真的往前走"
+        else:
+            weights["stick_it"] = max(weights["stick_it"], 4.0)
+            why.setdefault("stick_it", "一次性动作，结尾站在两只脚上给分")
+        if speed > 0.12:
+            weights.update(smooth_moves=0.4, jitter=0.8)
+            why["smooth_moves"] = f"动作本身很快（{speed:.2f} rad/步），平滑惩罚放松"
+        summary = (f"{'循环' if clip.loop else '一次性'}动作 · 头 {head_amp:.2f} / 腿 "
+                   f"{leg_amp:.2f} rad · 俯仰 {pitch_rng:.1f} rad · {clip.duration:.1f}s")
+        return {"ok": True, "behavior": "imitate", "clip": req.clip,
+                "weights": weights, "why": why, "summary": summary,
+                "steps": DEFAULT_STEP_BUDGET,
+                "features": {"headAmp": round(head_amp, 3), "legAmp": round(leg_amp, 3),
+                             "pitchRange": round(pitch_rng, 3), "speed": round(speed, 4),
+                             "loop": bool(clip.loop), "duration": round(float(clip.duration), 2)}}
+
+
+    @app.get("/runs/{name}/recipe")
+    def run_recipe(name: str) -> dict:
+        """一次训练用的动作片段 + 它实际训练时的奖惩权重。
+
+        用途：训练跑完之后，老师想「把这次的设置调一调再训一次」——面板拿这个
+        就能带着同一个动作、同一套权重重新打开准备窗口（AI 调奖惩也就在那儿）。"""
+        try:
+            path = run_dir(name)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        if not path.is_dir():
+            raise HTTPException(404, f"no run named “{name}”")
+        return {"ok": True, "run": name, "clip": run_clip(path),
+                "weights": run_trained_weights(path)}
 
     @app.get("/policies")
     def get_policies(request: Request) -> dict:
@@ -6497,6 +6806,74 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
         return {"enabled": bool(cfg["apiKey"]), "model": cfg["model"],
                 "key": ai_choreo.masked_key()}
 
+    @app.post("/ai/revise-clip")
+    def ai_revise_clip(req: "AiReviseReq") -> dict:
+        """在**同一段动作**上连续改关键帧：老师一句话，模型返回整段改过的 clip。
+
+        不落盘：面板拿到就替换时间轴，满意了再按 💾 保存。返回的 clip 已经过
+        `clean_clip` 校验（t 升序、首帧 t=0、角度夹到舵机限位），模型给出不合规
+        的东西时不会污染编辑器。"""
+        feedback = (req.feedback or "").strip()
+        if not feedback:
+            return {"ok": False, "message": "先写一句要改什么，比如「张开得再慢一点」。"}
+        if len(feedback) > 600:
+            return {"ok": False, "message": "一句话就够，600 字以内。"}
+        raw = req.clip if isinstance(req.clip, dict) else None
+        if raw is None:
+            if not req.name:
+                return {"ok": False, "message": "没有动作可改：先加载或生成一段"}
+            try:
+                raw = json.loads((clips_dir() / f"{req.name}.json").read_text(encoding="utf-8"))
+            except OSError:
+                return {"ok": False, "message": f"读不到动作「{req.name}」"}
+        try:
+            meta = scratch_for("microduck").meta()
+        except Exception:
+            meta = {}
+        try:
+            out = ai_choreo.ask_clip_revision(raw, meta, feedback)
+        except Exception as e:  # 网络/额度/JSON 形状：都当这次没改成
+            return {"ok": False, "message": f"AI 调用失败：{e}"}
+        name = str(raw.get("name") or req.name or "AI 调试")
+        try:
+            clip = clean_clip(name, out["clip"])
+        except ValueError as e:
+            return {"ok": False, "message": f"AI 给的动作不合规（{e}）—— 换个说法再试一次"}
+        return {"ok": True, "clip": clip, "message": out.get("message") or "已按你说的改"}
+
+    @app.post("/ai/tune-recipe")
+    def ai_tune_recipe(req: "AiTuneReq") -> dict:
+        """老师一句话 → 模型只调奖惩权重（动作、步数都不动）。
+
+        和 `/recipe/from-clip` 的分工：那个是几何规则给一个起点，这个是让老师
+        用话把起点改成他想要的样子（「头再抬高一点」「别让它往后退」）。"""
+        feedback = (req.feedback or "").strip()
+        if not feedback:
+            return {"ok": False, "message": "先写一句问题，比如「头抬得太低」「落地太砸」。"}
+        if len(feedback) > 600:
+            return {"ok": False, "message": "一句话就够，600 字以内。"}
+        try:
+            clip = motion_mod.load_clip(req.clip)
+        except FileNotFoundError:
+            return {"ok": False, "message": f"没有叫「{req.clip}」的动作"}
+        except (ValueError, KeyError) as e:
+            return {"ok": False, "message": f"动作读不出来：{e}"}
+        from .contract import HEAD_JOINT_IDS, LEG_JOINT_IDS
+        J = np.asarray(clip.joints, dtype=np.float64)
+        head_amp = float(np.abs(J[:, HEAD_JOINT_IDS].max(axis=0)
+                                - J[:, HEAD_JOINT_IDS].min(axis=0)).mean())
+        leg_amp = float(np.abs(J[:, LEG_JOINT_IDS].max(axis=0)
+                               - J[:, LEG_JOINT_IDS].min(axis=0)).mean())
+        summary = (f"{'循环' if clip.loop else '一次性'}动作，头 {head_amp:.2f} / 腿 "
+                   f"{leg_amp:.2f} rad，{clip.duration:.1f}s")
+        try:
+            out = ai_choreo.ask_reward(feedback, dict(req.weights or {}), summary)
+        except Exception as e:  # 网络/额度/JSON 形状，都当「这次没调成」告诉老师
+            return {"ok": False, "message": f"AI 调用失败：{e}"}
+        if not out.get("weights"):
+            return {"ok": False, "message": out.get("message") or "AI 没有给出可用的调整"}
+        return {"ok": True, "summary": summary, **out}
+
     @app.post("/ai/plan")
     def ai_plan(req: AiPlanReq, request: Request) -> dict:
         """One DeepSeek round trip. Returns the plan AND the clip name it
@@ -6710,6 +7087,10 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
 
     @app.post("/pose")
     def post_pose(req: PoseReq, robot: str = "microduck") -> dict:
+        with POSE_LOCK:          # 见 POSE_LOCK：mjData 不可并发
+            return _post_pose_locked(req, robot)
+
+    def _post_pose_locked(req: PoseReq, robot: str) -> dict:
         scratch = scratch_for(robot)
         try:
             joints = clean_joints(req.joints, scratch.spec.id)
@@ -6719,12 +7100,23 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
             pitch = _finite(req.rootPitch)
         except ValueError:
             raise HTTPException(422, "rootPitch must be a finite number")
-        bodies = scratch.solve(np.array(joints), pitch, req.ground)
+        try:
+            roll = _finite(req.rootRoll)
+        except ValueError:
+            raise HTTPException(422, "rootRoll must be a finite number")
+        try:
+            bodies = scratch.solve(np.array(joints), pitch, req.ground, roll)
+        except mujoco.FatalError as e:
+            # 极端姿势会把接触约束撑爆 mjModel 的预分配（mj_makeConstraint 直接
+            # FatalError）。以前这会让整个实验室进程退出 —— 一台机器掉线、全班
+            # 的页面同时变成「离线」。现在只把这一次请求判 422，机器人还能继续用。
+            raise HTTPException(422, f"这个姿势超出了物理解算器的容量（{e}）—— 把关节角度改小一点") from e
         return {
             "robot": scratch.spec.id,
             "bodies": bodies,
             "joints": joints,       # clamped — the editor snaps its sliders to these
             "rootPitch": round(pitch, 6),
+            "rootRoll": round(roll, 6),
             # Read straight after solve, off the same posed mjData.
             "balance": scratch.balance(),
             # Where each draggable point is for THIS pose — the IK handles.
@@ -6733,6 +7125,10 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
 
     @app.post("/ik")
     def post_ik(req: IkReq, robot: str = "microduck") -> dict:
+        with POSE_LOCK:
+            return _post_ik_locked(req, robot)
+
+    def _post_ik_locked(req: IkReq, robot: str) -> dict:
         """Inverse kinematics for a dragged foot or hand: the /pose answer
         for the joints that put every target where it was asked, with the
         other feet held on the spot. Targets are in the frame /pose reports
@@ -6743,6 +7139,7 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
         try:
             joints = clean_joints(req.joints, scratch.spec.id)
             pitch = _finite(req.rootPitch)
+            roll = _finite(req.rootRoll)
         except ValueError as e:
             raise HTTPException(422, str(e))
         targets = {}
@@ -6769,10 +7166,14 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
             if bad:
                 raise HTTPException(422, f"no effector named {bad[0]!r}")
             pins = tuple(req.pins)
-        res = scratch.solve_ik(np.array(joints), pitch, targets, pins=pins,
-                               ground=req.ground)
-        out_joints = [round(float(v), 6) for v in res.joints]
-        bodies = scratch.solve(np.array(out_joints), pitch, req.ground)
+        try:
+            res = scratch.solve_ik(np.array(joints), pitch, targets, pins=pins,
+                                   root_roll=roll, ground=req.ground)
+            out_joints = [round(float(v), 6) for v in res.joints]
+            bodies = scratch.solve(np.array(out_joints), pitch, req.ground)
+        except mujoco.FatalError as e:
+            # 与 /pose 同样的保护：解算器崩了只判这一次请求，不带走整个实验室。
+            raise HTTPException(422, f"这次 IK 超出了物理解算器的容量（{e}）—— 把目标点挪近一点") from e
         return {
             "robot": scratch.spec.id,
             "bodies": bodies,
@@ -6850,6 +7251,23 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
 
     # ------------------------------------------------ 🎥 screen captures
 
+    # --- 方法兜底：有些网络按 HTTP 方法拦截 ---------------------------------
+    # 校园网/企业网关里出现过「页面能开、POST 也通，但 PUT/DELETE 一律被重置」，
+    # 浏览器只能报 failed to fetch，服务端一行日志都收不到。给同一套逻辑再挂
+    # 一个 POST 入口，客户端在 PUT/DELETE 网络失败时改走 POST。
+    @app.post("/clips/{name}", include_in_schema=False)
+    def put_clip_via_post(name: str, body: dict, request: Request) -> dict:
+        return put_clip(name, body, request)
+
+    @app.post("/clips/{name}/delete", include_in_schema=False)
+    def delete_clip_via_post(name: str, request: Request) -> dict:
+        return delete_clip(name, request)
+
+    @app.post("/runs/{name}/delete", include_in_schema=False)
+    def delete_run_via_post(name: str, chain: bool = False,
+                            request: Request = None) -> dict:
+        return delete_run(name, chain, request)
+
     @app.post("/captures")
     async def post_capture(req: Request, name: str = "duck") -> dict:
         # This is the one route that reads a raw body with no schema, and it
@@ -6925,6 +7343,23 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
             st.events.append(f"Cleared {len(reaped)} finished trainee(s)")
         live = st.training_jobs()
         free = env_budget() - st.envs_in_use()
+        # MEMORY BEFORE ENVS. The env budget says 32, which is what the CPU can
+        # step — but nine trainers already filled this box's RAM, and the tenth
+        # was killed by the kernel along with the server. Check the resource
+        # that actually runs out first.
+        if len(live) >= max_jobs():
+            return {"matched": False,
+                    "message": f"这台机器最多同时跑 {max_jobs()} 个训练任务"
+                               f"（已有 {len(live)} 个，每个约占 {JOB_RAM_MB} MB 内存）。"
+                               "先停一个，或者等它训练完。",
+                    "busy": True}
+        available_mb = psutil.virtual_memory().available // (1024 * 1024)
+        if live and available_mb < JOB_RAM_MB + RAM_RESERVE_MB:
+            return {"matched": False,
+                    "message": f"内存不够再开一个：{len(live)} 个任务在跑，"
+                               f"只剩 {available_mb} MB（每个任务约需 {JOB_RAM_MB} MB，"
+                               f"再留 {RAM_RESERVE_MB} MB 给服务）。先停一个再开。",
+                    "busy": True}
         if live and free < MIN_JOB_ENVS:
             busy = ", ".join(f"“{j.display_title()}”" for j in live)
             return {"matched": False,
@@ -7100,8 +7535,11 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
         stage_weights = (req.stageWeights if req.stageWeights is not None
                          else prev_sticky["stageWeights"] or None)
         job_env = teach_env_knobs(req.env)
-        # Same "same as I had it" rule for the practice budget.
-        budget = req.steps if req.steps is not None else prev_sticky["steps"]
+        # Same "same as I had it" rule for the practice budget — but the first
+        # run of a trick now defaults to 100 万步 (the recipes' own 200–300 万
+        # made a classroom wait ~1 小时 before anything was worth watching).
+        budget = (req.steps if req.steps is not None
+                  else prev_sticky["steps"] or DEFAULT_STEP_BUDGET)
         stage_budgets = (req.stageSteps if req.stageSteps is not None
                          else prev_sticky["stageSteps"] or None)
         # TEACH_STEPS_OVERRIDE / TEACH_SNAP_OVERRIDE: testing knobs so probes
@@ -7110,8 +7548,10 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
         snap = os.environ.get("TEACH_SNAP_OVERRIDE")
         st.job = TrainingJob(
             b.id,
-            # What is left of the budget, capped at a full-size job.
-            envs=max(MIN_JOB_ENVS, min(BASE_ENVS, free)),
+            # What is left of the budget, capped at a full-size job, and
+            # divided by the number of seats we assume will want one. FAIR_DIV
+            # of 1 keeps the old first-come-takes-all behaviour.
+            envs=max(MIN_JOB_ENVS, min(BASE_ENVS, free // FAIR_DIV)),
             trainee_id=next_trainee_slot(st.ducks, st.jobs),  # after the reap
             # Helpers already on the lab pitch in from step one.
             helpers=len(helper_ducks(st.ducks)),
@@ -7289,6 +7729,24 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
                     "message": job_write_error(refused[0], seat)}
         for j in hit:
             j.stop()
+        # RECLAIM THE STAGE NOW. `reap_trainee_ducks` deliberately keeps the
+        # newest job's duck so its card can still be inspected — which is right
+        # for a run that FINISHED and wrong for one a seat just dismissed: a
+        # trainee duck left ticking steps its own MuJoCo env at 50 Hz forever.
+        # Measured 2026-12-18: six stopped jobs left six ducks, 2.5 of the
+        # box's 4 cores went to them and the classroom dropped to 0.7 fps with
+        # a roster that showed nothing training. An explicit stop is the user
+        # saying "done", so the ducks and their job entries go with it.
+        doomed = {j.trainee_id for j in hit if getattr(j, "trainee_id", None)}
+        if doomed:
+            st.ducks[:] = [d for d in st.ducks if d.id not in doomed]
+            st.jobs = [j for j in st.jobs if j not in hit]
+            if st.job in hit:
+                st.job = st.jobs[-1] if st.jobs else None
+            save_lab_state(st.ducks)
+            st.events.append(f"Cleared {len(doomed)} trainee(s) from the stage")
+        else:
+            reap_trainee_ducks(st)
         if hit:
             st.events.append(
                 "Training stopped" if want is None
@@ -7636,6 +8094,7 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
 
     async def do_assign(duck_id: str, policy_id: str,
                         showcase: bool = False) -> None:
+        started = time.monotonic()
         duck = st.duck(duck_id)
         if duck is None:
             st.events.append(f"assign failed: no duck {duck_id}")
@@ -7725,8 +8184,10 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
         duck.handoff_fn = handoff_fn_for(path) if ho else None
         duck.handoff_recenter = handoff_recenter_for(path) if ho else None
         duck.handed = False
+        took = (time.monotonic() - started) * 1000.0
         st.events.append(f"{duck_id} now runs {label}"
-                         + (f" ({run_name})" if label != run_name else ""))
+                         + (f" ({run_name})" if label != run_name else "")
+                         + (f" — {took/1000:.1f}s" if took > SLOW_REQUEST_MS else ""))
         save_lab_state(st.ducks)
 
     async def do_spawn_helper(run: str | None = None) -> None:
@@ -8065,6 +8526,17 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
             t -= dur
         return np.zeros(3, np.float32), "auto"
 
+    async def push_frame(sock: WebSocket, payload: str) -> None:
+        """Send one frame to one client, off the tick loop's critical path."""
+        try:
+            await asyncio.wait_for(sock.send_text(payload),
+                                   timeout=FRAME_SEND_TIMEOUT_S)
+            st.ws_seen[sock] = time.monotonic()
+        except Exception:                # dead socket, or five frames behind
+            drop_client(st, sock)
+        finally:
+            st.sending.discard(sock)
+
     async def lab_loop():
         tick = 0
         next_t = time.monotonic()
@@ -8264,7 +8736,13 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
                 # newest so a finished run still shows its result.
                 live = st.training_jobs()
                 st.stats = stats.sample(live[0] if live else st.job)
-            if tick % SEND_EVERY == 0 and st.clients:
+            # 25 Hz idle, 12.5 Hz while a job trains: a training frame carries
+            # the job payload (~5 KB) on top of the ducks, and sixteen seats at
+            # 25 Hz turned that into 32 Mbps — more than the classroom relay's
+            # link. The animation is a duck standing or walking; halving the
+            # frame rate costs nothing visible and halves the bill.
+            send_every = SEND_EVERY * (2 if st.training_jobs() else 1)
+            if tick % send_every == 0 and st.clients:
                 # Stage layout, once per frame — every slot pitched by its own
                 # robot. The viewer draws what this says and only falls back to
                 # its own duck-pitched grid for a server that predates it.
@@ -8425,22 +8903,24 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
                     } for i, d in enumerate(st.ducks)],
                 })
                 st.events.clear()  # one-shot toasts: deliver once, then drop
-                dead = []
-                # Snapshot: `await` inside the send suspends this task, and a
-                # browser connecting or dropping in that window mutates
-                # st.clients — "Set changed size during iteration" then killed
-                # lab_loop outright. Nothing retrieves that task's exception
-                # (make_app parks it in the lifespan frame), so the lab went
-                # on serving HTTP and accepting sockets while every duck froze
-                # and the scene sat empty, with no line in the log.
+                # NEVER AWAIT A CLIENT IN THIS LOOP. The send used to be inline
+                # and unconditional, which made the slowest last mile in the
+                # room the pace of the whole class: `await c.send_text()`
+                # blocks on TCP backpressure, so one student on a trans-Pacific
+                # link froze every other seat until their buffer drained — and
+                # the loop then sprinted to catch up, which is the "it moved
+                # twenty seconds later" report. Frames are latest-wins state,
+                # so a client that cannot keep up misses intermediate ones and
+                # the next frame it takes is current.
+                #
+                # The list snapshot still matters for the other reason it was
+                # written: a browser connecting or dropping mutates st.clients,
+                # and iterating the live set killed lab_loop outright.
                 for c in list(st.clients):
-                    try:
-                        await c.send_text(frame)
-                        st.ws_seen[c] = time.monotonic()
-                    except Exception:
-                        dead.append(c)
-                for c in dead:
-                    drop_client(st, c)
+                    if c in st.sending:      # previous frame still draining
+                        continue
+                    st.sending.add(c)
+                    asyncio.create_task(push_frame(c, frame))
             next_t += 1.0 / TICK_HZ
             await asyncio.sleep(max(0.0, next_t - time.monotonic()))
 

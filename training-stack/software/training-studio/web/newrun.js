@@ -1,6 +1,6 @@
 import {html,useState,useEffect,useRef} from '/shared/vendor/preact-htm.module.js';
 import {Icon,Badge} from './ui.js';
-import {CONFIG_FIELDS,defaultsFor,advancedChanges,effectiveConfig,profileSummary,formatNumber,hasMatchingSmoke,normalizeSkill,recipeTitle,rewardDefaults,rewardChanges} from './state.js';
+import {CONFIG_FIELDS,defaultsFor,advancedChanges,effectiveConfig,profileSummary,formatNumber,hasMatchingSmoke,normalizeSkill,recipeTitle,rewardDefaults,rewardChanges,activeRuns,slotsFull} from './state.js';
 import {SkillFields} from './skillform.js';
 import {getLang,t,pick} from './i18n.js';
 
@@ -38,6 +38,6 @@ export function NewRun({state,initial={},onClose,onCreate}) {
       <div class="advanced-box"><button type="button" class="advanced-toggle" aria-expanded=${advanced} onClick=${()=>setAdvanced(v=>!v)}><span><${Icon} name="settings"/>${pick(lang,'进阶设置','Advanced settings')}${changes.length>0&&html`<${Badge} tone="amber">${pick(lang,`已自定义 ${changes.length} 项`,`${changes.length} custom`)}<//>`}</span><${Icon} name="down" className=${advanced?'rotate':''}/></button>${!advanced&&changes.length>0&&html`<div class="change-summary">${changes.map(c=>`${pick(lang,c.label,c.label_en||c.label)} ${formatNumber(c.value,6)}`).join(' · ')}</div>`}${advanced&&advancedBlock}</div>
       ${kind==='train'&&!smokePassed&&html`<div class="notice amber" role="status"><${Icon} name="info"/><span>动作目标、学习率、种子或鸭子档案与已通过的短试跑不一致。请用当前设置重新短试跑；正式训练参数会保留。</span></div>`}${error&&html`<div role="alert" class="notice red"><${Icon} name="alert"/><span>${error}</span></div>`}
       ${!state.environment?.ready&&state.mode!=='demo'&&html`<div class="notice amber"><${Icon} name="alert"/>训练环境还没准备好，请先查看「计算环境」。</div>`}
-    </div><footer class="drawer-footer"><div><b>${kind==='smoke'||!smokePassed?'先跑通，再训练':'准备开始这次实验'}</b><small>${kind==='smoke'||!smokePassed?'64 个环境 / 5 轮 / 检查训练链路':`${formatNumber(config.num_envs,0)} 个环境 / ${formatNumber(config.iterations,0)} 轮`}</small></div><button class="btn primary" type="submit" disabled=${busy||(!state.environment?.ready&&state.mode!=='demo')||!!state.active_run_id}>${busy?html`<span class="spinner"/>`:html`<${Icon} name="play" size=${16}/>`}${busy?'正在创建…':state.active_run_id?'已有任务运行':kind==='smoke'||!smokePassed?'开始短试跑':'开始训练'}</button></footer></form>
+    </div><footer class="drawer-footer"><div><b>${kind==='smoke'||!smokePassed?'先跑通，再训练':'准备开始这次实验'}</b><small>${kind==='smoke'||!smokePassed?'64 个环境 / 5 轮 / 检查训练链路':`${formatNumber(config.num_envs,0)} 个环境 / ${formatNumber(config.iterations,0)} 轮`}</small></div><button class="btn primary" type="submit" disabled=${busy||(!state.environment?.ready&&state.mode!=='demo')||slotsFull(state)}>${busy?html`<span class="spinner"/>`:html`<${Icon} name="play" size=${16}/>`}${busy?'正在创建…':slotsFull(state)?(state.max_parallel_runs>1?`并行位已满（${activeRuns(state).length}/${state.max_parallel_runs}）`:'已有任务运行'):kind==='smoke'||!smokePassed?'开始短试跑':'开始训练'}</button></footer></form>
   </section></div>`;
 }

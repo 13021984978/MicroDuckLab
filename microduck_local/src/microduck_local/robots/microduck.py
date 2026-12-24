@@ -230,6 +230,12 @@ class MicroduckBody(RobotSpec):
         },
     }
 
+    #: 2026-12-18 用户要求：磕头（`bow_kowtow`）不再进策略库。ONNX 和它的
+    #: `.bow.json` 都留在 `policies/trained/` 磁盘上（继续可训练、可回放），
+    #: 只是不上策略库——和 `OFFICIAL` 同样的做法："文件在磁盘上，库由这张表
+    #: 说了算"。想恢复就把名字从这里删掉。
+    TRAINED_HIDDEN = {"bow_kowtow"}
+
     def trained_policies(self, policies_dir) -> tuple[dict, ...]:
         """`policies/trained/` 里的自有模型，作为单独一组进策略库。
 
@@ -244,6 +250,8 @@ class MicroduckBody(RobotSpec):
             return ()
         out = []
         for p in sorted(d.glob("*.onnx")):
+            if p.stem in self.TRAINED_HIDDEN:
+                continue
             cn, note = self.TRAINED.get(p.stem, (p.stem, ""))
             entry = {"id": f"trained:{p.stem}", "label": cn,
                      "group": "trained", "groupTitle": "自己训练的（闭环动作）",

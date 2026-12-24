@@ -9,6 +9,7 @@ import hmac
 import ipaddress
 import json
 import mimetypes
+import os
 import re
 import socket
 import select
@@ -88,6 +89,9 @@ def create_server(service, host="127.0.0.1", port=8093, *, web_root=None, shared
     lab_port = lab_parts.port or 80
     lab_root = Path(web_root / "lab")
     allowed_hosts = {"localhost", "127.0.0.1", "::1"}
+    #: 反向隧道部署（frp/ngrok）：公网 Host 与本地监听口不同，白名单由环境给。
+    allowed_hosts.update(h.strip().lower() for h in
+                         os.environ.get("STUDIO_ALLOWED_HOSTS", "").split(",") if h.strip())
     if not is_loopback(host):
         allowed_hosts.update({host.lower(), socket.gethostname().lower(), socket.getfqdn().lower()})
         try:
@@ -101,19 +105,22 @@ def create_server(service, host="127.0.0.1", port=8093, *, web_root=None, shared
 
         def setup(self):
             super().setup()
-            self.connection.settimeout(10)
+            # 10s 在慢网（校园网/手机热点）上会把「首字节还没回来」的连接直接掐掉，
+            # 浏览器那边表现就是 failed to fetch。放宽到 30s，写请求再单独放宽。
+            self.connection.settimeout(30)
 
         def log_message(self, fmt, *args):
             # Avoid exposing access tokens, file paths or user payloads in HTTP logs.
             pass
 
-        def _headers(self, code, content_type, length, extra=None, *, lab=False):
+        def _headers(self, code, content_type, length, extra=None, *, lab=False,
+                     cache="no-store"):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(length))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             if lab:
                 # The exported viewer is our own build: Next ships an inline
                 # bootstrap per page, three.js keeps no remote deps, and every
@@ -316,6 +323,11 @@ def create_server(service, host="127.0.0.1", port=8093, *, web_root=None, shared
                 match = re.fullmatch(r"/api/tracks/([a-f0-9]{12})", path)
                 if match:
                     return self._json(200, {"track": service.delete_track(match[1])})
+                match = re.fullmatch(r"/api/runs/([a-f0-9]{12})", path)
+                if match:
+                    if (self.headers.get("Content-Length") or "0").strip() not in ("", "0"):
+                        raise StudioError("此操作不接受额外参数")
+                    return self._json(200, {"deleted": service.delete_run(match[1])})
                 raise StudioError("未找到 API 或操作", 404)
             raise StudioError("未找到 API 或操作", 404)
 
@@ -347,6 +359,9 @@ def create_server(service, host="127.0.0.1", port=8093, *, web_root=None, shared
             url = lab_base + target + (("?" + query) if query else "")
             data = None
             if self.command in ("POST", "PUT", "PATCH", "DELETE"):
+                # 上传动作 JSON 可能几百 KB，慢上行走满 10s 就被掐断 → 浏览器报
+                # failed to fetch。给这一段单独放宽。
+                self.connection.settimeout(120)
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
@@ -369,19 +384,44 @@ def create_server(service, host="127.0.0.1", port=8093, *, web_root=None, shared
             accept = self.headers.get("Accept")
             if accept:
                 request.add_header("Accept", accept)
+            # 压缩与条件请求：/scene 有 11 MB，慢网络上压不压缩是「能不能上课」的差别。
+            for key in ("Accept-Encoding", "If-None-Match", "If-Modified-Since"):
+                value = self.headers.get(key)
+                if value:
+                    request.add_header(key, value)
             byte_range = self.headers.get("Range")
             if byte_range:
                 request.add_header("Range", byte_range)
+            upstream_headers = {}
             try:
                 with urllib.request.urlopen(request, timeout=120) as response:
                     body, code = response.read(), response.status
                     mime = response.headers.get("Content-Type", "application/octet-stream")
+                    upstream_headers = response.headers
             except urllib.error.HTTPError as exc:
                 body, code = exc.read(), exc.code
                 mime = exc.headers.get("Content-Type", "application/json; charset=utf-8")
+                upstream_headers = exc.headers
             except OSError:
+                # 502 也留一行日志：学生看到的那句“连不上”要能在服务端找到对应记录。
+                print(f"[lab] {self.command} {url} -> 502 upstream down", flush=True)
                 return self._json(502, {"error": "鸭子实验室后端没有运行（127.0.0.1:8788）——先启动 duck-lab 再打开这一页。"})
-            self._headers(code, mime, len(body), lab=True)
+            # 全量留痕：老师报「连不上」时，日志里有没有这一行本身就说明请求
+            # 到没到服务器（一行都没有 = 客户端到 ECS/隧道这一段断了）。
+            print(f"[lab] {self.command} {url} -> {code} "
+                  f"({len(body)}B, origin={self.headers.get('Origin')})", flush=True)
+            extra = {}
+            for key in ("Content-Encoding", "ETag", "Last-Modified"):
+                value = upstream_headers.get(key) if upstream_headers else None
+                if value:
+                    extra[key] = value
+            # 只缓存 /scene（11 MB 的模型几何，几乎不变）。其它 GET 一律 no-store：
+            # 之前一刀切缓存 60 秒，把 /clips 也缓存了，于是「保存成功但动作列表
+            # 没变化」——列表读到的还是保存前的旧响应。
+            path_only = urlsplit(url).path.rstrip("/")
+            cache = ("private, max-age=60"
+                     if self.command == "GET" and path_only == "/scene" else "no-store")
+            self._headers(code, mime, len(body), extra, lab=True, cache=cache)
             if self.command != "HEAD":
                 self.wfile.write(body)
 

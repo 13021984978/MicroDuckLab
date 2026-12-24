@@ -28,6 +28,8 @@ def main():
     parser.add_argument("--lab-base", default=os.environ.get("LAB_BASE", "http://127.0.0.1:8788"),
                         help="duck-lab 地址；/labapi/* 转发到这里，鸭子实验室页靠它取三维数据")
     parser.add_argument("--open", action="store_true", help="在浏览器中打开界面")
+    parser.add_argument("--max-parallel", type=int, default=int(os.environ.get("STUDIO_MAX_PARALLEL_RUNS", "1")),
+                        help="同时执行的真实训练/评估/导出数，默认 1；提高后要按显存下调每个任务的并行环境数")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("端口必须在 0–65535 之间")
@@ -36,7 +38,7 @@ def main():
     service = None
     server = None
     try:
-        service = StudioService(args.state_dir, args.training_root, demo=args.demo)
+        service = StudioService(args.state_dir, args.training_root, demo=args.demo, max_parallel_runs=args.max_parallel)
         server = create_server(service, args.host, args.port, token=args.token, lab_base=args.lab_base,
                                allow_lan=args.lan)
         url_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host

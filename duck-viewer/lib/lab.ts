@@ -633,13 +633,19 @@ export async function deleteRun(
   name: string,
   chain = false
 ): Promise<{ deleted: string[]; freedBytes: number }> {
+  const q = chain ? "?chain=true" : "";
   const res = await fetch(
-    `${LAB_HTTP}/runs/${encodeURIComponent(name)}${chain ? "?chain=true" : ""}`,
+    `${LAB_HTTP}/runs/${encodeURIComponent(name)}${q}`,
     { method: "DELETE" }
-  ).catch(() => {
-    // A dead lab throws a bare "Failed to fetch"; say WHERE nothing answered,
-    // matching the panel's "can't load policies from :8788" line.
-    throw new Error(`can't reach the lab at ${LAB_HOST} — nothing was deleted`);
+  ).catch(async () => {
+    // 有些网络按方法拦 DELETE（页面和 POST 都通，只有删除报 Failed to fetch）。
+    // 服务端给同一套逻辑挂了 POST 入口，这里直接改走它。
+    try {
+      return await fetch(`${LAB_HTTP}/runs/${encodeURIComponent(name)}/delete${q}`,
+        { method: "POST" });
+    } catch {
+      throw new Error(`can't reach the lab at ${LAB_HOST} — nothing was deleted`);
+    }
   });
   if (!res.ok) {
     // FastAPI puts the human-readable reason in `detail`; fall back to the

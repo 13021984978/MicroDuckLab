@@ -97,6 +97,8 @@ interface PendingTeach {
     startStage?: number;
     initFrom?: string;
     robot?: string;
+    /** 练习步数：面板里「⏱ 练 X M 步」的当前值，requestTeach 统一补上。 */
+    steps?: number;
   };
   title: string;
   emoji?: string;
@@ -258,6 +260,10 @@ function RecipeRows({ terms }: { terms: BehaviorCard["terms"] }) {
 /** The recipe's own practice budget: a staged curriculum sums its stages, a
  *  single-run behavior trains defaultSteps — the baseline a user-chosen
  *  budget replaces. */
+/** 与服务端 `DEFAULT_STEP_BUDGET` 一致：用户没选过步数时，第一次开训练 100 万步。
+ *  配方自带的 200–300 万是给离线长跑的，课堂上等不起。 */
+const DEFAULT_STEPS = 1_000_000;
+
 function cardSteps(card: BehaviorCard): number {
   return card.curriculum?.length
     ? card.curriculum.reduce((sum, s) => sum + s.steps, 0)
@@ -1248,7 +1254,9 @@ export function TeachPanel({
   // "How long should it practice?" is folded to one line until asked for: the
   // recipe's own plan is right for nearly everyone, and three rows about
   // M steps used to stand between a newcomer and the trick chips.
-  const [budgetOpen, setBudgetOpen] = useState(false);
+  // 默认展开：课堂第一句问的就是「练多久」。折叠起来时它只显示一行，
+  // 老师会以为步数是写死的（3M），所以直接把步数输入摆出来。
+  const [budgetOpen, setBudgetOpen] = useState(true);
   const [training, setTraining] = useState<TrainingPayload | null>(null);
   // Read off the streamed roster rather than the trainer: the trainee duck in
   // the scene runs the newest snapshot, so this is the speed the user is
@@ -1269,10 +1277,16 @@ export function TeachPanel({
   // plus an editable copy of the imitate recipe's weights. 开始训练 turns it
   // into `pending` (the confirm), so a class never starts a 300 万步 run by
   // mis-clicking the ⚡ on a clip row.
+  // 🧠 对话调奖惩：老师描述「哪儿不对」，模型只改奖惩权重。
+  const [aiChat, setAiChat] = useState<{ role: "you" | "ai"; text: string }[]>([]);
+  const [aiInput, setAiInput] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
   const [clipPrep, setClipPrep] = useState<{
     clip: string;
     card: BehaviorCard | null;
     weights: Record<string, number>;
+    /** 服务端按动作反推配方时给的一句话说明（为什么这么配）。 */
+    note?: string;
   } | null>(null);
   // Un-launched per-stage pins, keyed by 1-based stage; null = "hand this
   // stage back its proportional share".
@@ -1475,7 +1489,14 @@ export function TeachPanel({
   /** Every launch goes through here: it parks the request in the confirm card
    *  instead of POSTing it. See `pending`. */
   function requestTeach(job: PendingTeach) {
-    setPending(job);
+    // 所有开训路径（打字、配方、重训、微调、🎬 训练这个）最后都汇到这里 ——
+    // 把面板里选的练习步数挂上去。以前只有主面板那条路自己带 steps，
+    // 「训练这个」选多少都被丢掉，服务端只好用配方默认值（所以看起来改不动）。
+    const body =
+      job.body.steps == null && budgetSteps != null
+        ? { ...job.body, steps: budgetSteps }
+        : job.body;
+    setPending({ ...job, body });
   }
 
   async function confirmTeach() {
@@ -1495,16 +1516,35 @@ export function TeachPanel({
    *  adjustable. Nothing is started — 开始训练 → 确认 is still two clicks away.
    *  A clip is trained by the `imitate` behavior ("copy the animation"), so
    *  its card supplies the term list. */
-  const prepClip = useCallback((name: string) => {
+  const prepClip = useCallback((name: string, seedWeights?: Record<string, number>) => {
     setOpen(true);
     setWide(true);
     setPending(null);
     setClipPrep({ clip: name, card: null, weights: {} });
+    setAiChat([]);
+    setAiInput("");
     fetch(`${LAB_HTTP}/behaviors`)
       .then((r) => r.json())
       .then((d: { behaviors?: BehaviorCard[] }) => {
         const card = (d.behaviors ?? []).find((b) => b.id === "imitate") ?? null;
         setClipPrep((p) => (p && p.clip === name ? { ...p, card } : p));
+      })
+      .catch(() => {});
+    // 配方不再一律用「摇头」那套默认权重：服务端读这段动作（头/腿幅度、
+    // 俯仰、快慢、循环与否）反推一份，理由一起回来，老师在下面还能手改。
+    fetch(`${LAB_HTTP}/recipe/from-clip`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clip: name }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { weights?: Record<string, number>; summary?: string } | null) => {
+        if (!d?.weights) return;
+        setClipPrep((p) =>
+          p && p.clip === name
+            ? { ...p, weights: { ...p.weights, ...d.weights, ...(seedWeights ?? {}) }, note: d.summary }
+            : p
+        );
       })
       .catch(() => {});
   }, []);
@@ -1517,6 +1557,37 @@ export function TeachPanel({
     window.addEventListener("lab-train-clip", onClip);
     return () => window.removeEventListener("lab-train-clip", onClip);
   }, [prepClip]);
+
+  /** 一句话 → 模型调权重。只动奖惩，不动动作/步数；失败也留在对话里。 */
+  async function tuneRecipe() {
+    const text = aiInput.trim();
+    if (!text || !clipPrep || aiBusy) return;
+    setAiInput("");
+    setAiChat((c) => [...c, { role: "you", text }]);
+    setAiBusy(true);
+    try {
+      const res = await fetch(`${LAB_HTTP}/ai/tune-recipe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clip: clipPrep.clip,
+          feedback: text,
+          weights: clipPrep.weights,
+        }),
+      });
+      const d = (await res.json().catch(() => null)) as
+        | { ok?: boolean; message?: string; weights?: Record<string, number>; why?: Record<string, string> }
+        | null;
+      if (!d?.ok) throw new Error(d?.message || `HTTP ${res.status}`);
+      const why = Object.entries(d.why ?? {}).map(([k, v]) => `${k}：${v}`).join("；");
+      setClipPrep((p) => (p ? { ...p, weights: { ...p.weights, ...(d.weights ?? {}) } } : p));
+      setAiChat((c) => [...c, { role: "ai", text: `${d.message || "已按你说的调了"}${why ? `（${why}）` : ""}` }]);
+    } catch (e) {
+      setAiChat((c) => [...c, { role: "ai", text: `没调成：${String((e as Error)?.message ?? e)}` }]);
+    } finally {
+      setAiBusy(false);
+    }
+  }
 
   function startClipRun() {
     if (!clipPrep) return;
@@ -1658,8 +1729,12 @@ export function TeachPanel({
       : resolveStageSteps(declared, budgetSteps ?? training?.chosenBudget ?? null, pins);
   // Before the first trick there are no stages to split — the typed number
   // is the whole story.
-  const planTotal = training ? plan.reduce((s, v) => s + v, 0) : (budgetSteps ?? 0);
-  const budgetShown = budgetSteps ?? training?.chosenBudget ?? null;
+  // 没在跑、也没选过步数时，显示的就是「默认 100 万」——与服务端实际会用的
+  // 数字一致，避免面板写「按配方」而实际跑 1M。
+  const planTotal = training
+    ? plan.reduce((s, v) => s + v, 0)
+    : (budgetSteps ?? DEFAULT_STEPS);
+  const budgetShown = budgetSteps ?? training?.chosenBudget ?? DEFAULT_STEPS;
   const offRecipe = training != null && (planTotal !== declaredTotal || Object.keys(pins).length > 0);
   // The one line the confirm card adds to "which trick": how long it will
   // practice, in the same words the ⏱ row uses so the two never disagree.
@@ -1670,7 +1745,7 @@ export function TeachPanel({
         ? `${fmtSteps(budgetShown)} practice steps${
             budgetShown !== declaredTotal && declaredTotal ? ` (the recipe says ${fmtSteps(declaredTotal)})` : ""
           }`
-        : "as many practice steps as the recipe asks for";
+        : `${fmtSteps(DEFAULT_STEPS)} practice steps (default)`;
   const resetToRecipe = () => {
     setBudgetSteps(declaredTotal);
     const cleared: Record<number, number | null> = {};
@@ -1725,6 +1800,7 @@ export function TeachPanel({
     minHeight: 460,
     display: "flex",
     flexDirection: "column",
+    overflowY: "auto",
     background: "rgba(14, 16, 20, 0.86)",
     border: "1px solid rgba(255,255,255,0.09)",
     borderRadius: 10,
@@ -1905,6 +1981,37 @@ export function TeachPanel({
             </div>
           )
         )}
+        {/* 跑完之后重新打开准备窗口：同一个动作 + 这次实际用的奖惩。
+            没有这个入口，学生练完就再也回不到「AI 帮你调奖惩再训一次」。 */}
+        {!clipPrep && training && ["done", "stopped", "failed"].includes(String(training.status)) && training.runName && (
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                const r = await fetch(`${LAB_HTTP}/runs/${encodeURIComponent(training.runName!)}/recipe`);
+                const d = (await r.json().catch(() => null)) as
+                  | { clip?: string | null; weights?: Record<string, number> }
+                  | null;
+                if (!d?.clip) {
+                  pushToast("这次训练没有关联动作（不是照着动画训的），没法带着奖惩重开");
+                  return;
+                }
+                prepClip(d.clip, d.weights ?? {});
+              } catch {
+                pushToast("⚠ 读不到这次的配方");
+              }
+            }}
+            style={{
+              marginBottom: 6, alignSelf: "flex-start",
+              background: "#1c2230", color: "#9fb4d8",
+              border: "1px solid rgba(125, 184, 216, 0.35)", borderRadius: 6,
+              padding: "4px 10px", fontFamily: mono, fontSize: 11, cursor: "pointer",
+            }}
+            title="带着这次训练用的动作和奖惩，重新打开准备窗口（可在里面让 AI 调奖惩）"
+          >
+            🧠 调奖惩再训一次
+          </button>
+        )}
         {!clipPrep && training && (
           <LiveTraining
             t={training}
@@ -1978,7 +2085,12 @@ export function TeachPanel({
             style={{
               background: "#181c24", borderRadius: 8, padding: "8px 10px",
               marginBottom: 6, border: "1px solid rgba(125, 184, 216, 0.28)",
-              flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column",
+              display: "flex", flexDirection: "column",
+              // 高度用 vh 直接封顶，**不**依赖父容器的 flex 分配 —— 之前靠
+              // flex:1 1 auto，窗口一矮这块被压成 0 高，奖惩看不见、按钮被挤出
+              // 视野，看起来就像「改动没生效」。
+              maxHeight: "calc(100vh - 240px)",
+              overflowY: "auto", overscrollBehavior: "contain",
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -2000,11 +2112,54 @@ export function TeachPanel({
             <div style={{ color: "#8b93a3", fontSize: 10, margin: "3px 0 7px" }}>
               先按这节课要强调的东西改奖惩，再按「开始训练」—— 还要再确认一次才真的开跑。
             </div>
+            <div style={{ marginBottom: 6 }}>
+              {aiChat.slice(-4).map((m, i) => (
+                <div key={i} style={{ fontSize: 10, lineHeight: 1.5,
+                                      color: m.role === "you" ? "#8b93a3" : "#9fb4d8" }}>
+                  {m.role === "you" ? "你：" : "🧠 "}{m.text}
+                </div>
+              ))}
+              <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                <input
+                  value={aiInput}
+                  onChange={(e) => setAiInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") tuneRecipe();
+                  }}
+                  placeholder="跟 AI 说哪儿不对，例如：头抬得太低、落地太砸、别往后退"
+                  style={{ flex: 1, minWidth: 0, background: "#111520", color: "#dfe5f0",
+                           border: "1px solid #2a3140", borderRadius: 6,
+                           padding: "4px 8px", fontSize: 11 }}
+                />
+                <button
+                  type="button"
+                  onClick={tuneRecipe}
+                  disabled={aiBusy || !aiInput.trim()}
+                  title="让 AI 按这句话调整奖惩（动作和步数不变）"
+                  style={{ background: "#2a4360", color: "#e8e6e1",
+                           border: "1px solid #7db8d8", borderRadius: 6,
+                           padding: "4px 10px", fontFamily: mono, fontSize: 11,
+                           cursor: aiBusy || !aiInput.trim() ? "not-allowed" : "pointer",
+                           opacity: aiBusy || !aiInput.trim() ? 0.5 : 1 }}
+                >
+                  {aiBusy ? "…" : "调一下"}
+                </button>
+              </div>
+            </div>
+            {clipPrep.note && (
+              <div style={{ color: "#9fb4d8", fontSize: 10, marginBottom: 6 }}>
+                🧠 配方按这段动作生成：{clipPrep.note}
+                <span style={{ color: "#7f8794" }}>（下面改过的项优先）</span>
+              </div>
+            )}
             {clipPrep.card ? (
               <>
                 {/* 16 条奖惩一次看全 —— 不再钉死 152px 让老师翻着调。剩下的
                     高度全给这张表，表比面板高才滚。 */}
-                <div style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", paddingRight: 2 }}>
+                {/* 只保留外层这一个滚动容器：里层原来也是 flex+overflow，窗口一矮
+                    就被压成 0 高（表看不见、按钮被挤到视野外）。这里让它自然撑开，
+                    整块跟着外层一起滚。 */}
+                <div style={{ paddingRight: 2 }}>
                   {byPolarity(clipPrep.card.terms).map((t) => {
                     const v = clipPrep.weights[t.key] ?? t.weight;
                     const max = t.weight > 0 ? t.weight * 2.5 : 1;
@@ -2051,15 +2206,47 @@ export function TeachPanel({
                     );
                   })}
                 </div>
-                <div style={{ color: "#8b93a3", fontSize: 10, marginTop: 5 }}>
-                  ⏱ 练 {fmtSteps(budgetSteps ?? clipPrep.card.defaultSteps)} 步
-                  {budgetSteps != null ? "（已手改）" : "（配方默认）"}
+                {/* 这一行以前只是只读的一行字，老师在「训练这个」里改不了步数。
+                    现在给同一个百万步输入 + 预设 —— 和主面板共用 budgetSteps，
+                    改完按「开始训练」就按这个数跑。 */}
+                <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                  <span style={{ color: "#8b93a3", fontSize: 10 }}>⏱ 练</span>
+                  <MStepsInput
+                    value={budgetSteps ?? DEFAULT_STEPS}
+                    placeholder="1"
+                    onCommit={setBudgetSteps}
+                  />
+                  <span style={{ color: "#8b93a3", fontSize: 10 }}>M 步</span>
+                  {BUDGET_PRESETS_M.map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setBudgetSteps(m * 1_000_000)}
+                      title={`练 ${m} 百万步`}
+                      style={{
+                        background: budgetSteps === m * 1_000_000 ? "#2a4360" : "#1c2230",
+                        color: "#9fb4d8",
+                        border: "1px solid rgba(255,255,255,0.10)",
+                        borderRadius: 5,
+                        padding: "2px 6px",
+                        fontFamily: mono,
+                        fontSize: 10,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {m}M
+                    </button>
+                  ))}
+                  <span style={{ color: "#7f8794", fontSize: 10 }}>
+                    {budgetSteps != null ? "（已手改）" : "（默认 1M）"}
+                  </span>
                 </div>
               </>
             ) : (
               <div style={{ color: "#8b93a3", fontSize: 10 }}>正在读奖惩表…</div>
             )}
-            <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+            <div style={{ display: "flex", gap: 6, marginTop: 8, position: "sticky",
+                          bottom: 0, background: "#181c24", paddingTop: 6 }}>
               <button
                 type="button"
                 onClick={startClipRun}
@@ -2197,6 +2384,45 @@ export function TeachPanel({
             </div>
           )}
         </div>
+        {/* 兜底条：准备训练时，「步数 + 开始训练」固定在面板底部 —— 即使奖惩表
+            因为窗口高度滚不动，这两个控件也一定在视野里。 */}
+        {clipPrep && (
+          <div style={{
+            display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap",
+            padding: "6px 8px", marginBottom: 4, borderRadius: 8,
+            background: "#181c24", border: "1px solid rgba(125, 184, 216, 0.28)",
+          }}>
+            <span style={{ color: "#8b93a3", fontSize: 10 }}>🎬 {clipPrep.clip}</span>
+            <span style={{ color: "#8b93a3", fontSize: 10 }}>⏱</span>
+            <MStepsInput value={budgetSteps ?? DEFAULT_STEPS} placeholder="1" onCommit={setBudgetSteps} />
+            <span style={{ color: "#8b93a3", fontSize: 10 }}>M 步</span>
+            <button
+              type="button"
+              onClick={startClipRun}
+              disabled={!clipPrep.card}
+              style={{
+                background: "#2a4360", color: "#e8e6e1",
+                border: "1px solid #7db8d8", borderRadius: 6,
+                padding: "4px 12px", fontFamily: mono, fontSize: 11,
+                cursor: clipPrep.card ? "pointer" : "not-allowed",
+                opacity: clipPrep.card ? 1 : 0.5,
+              }}
+            >
+              ▶ 开始训练
+            </button>
+            <button
+              type="button"
+              onClick={() => setClipPrep(null)}
+              style={{
+                background: "#1c2230", color: "#9fb4d8",
+                border: "1px solid rgba(255,255,255,0.10)", borderRadius: 6,
+                padding: "4px 10px", fontFamily: mono, fontSize: 11, cursor: "pointer",
+              }}
+            >
+              取消
+            </button>
+          </div>
+        )}
         <form
           onSubmit={(e) => {
             e.preventDefault();

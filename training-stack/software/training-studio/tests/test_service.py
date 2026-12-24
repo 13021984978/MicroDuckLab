@@ -137,6 +137,33 @@ class ServiceTests(unittest.TestCase):
         run = self.create(kind="train", config={"iterations": 10})
         self.assertEqual(run["kind"], "train")
 
+    def test_parallel_capacity_admits_cap_runs_and_reports_each_slot(self):
+        service = StudioService(self.root / "pool", self.root / "engine", demo=True,
+                                demo_interval=0.4, max_parallel_runs=3)
+        try:
+            self.assertFalse(service.state()["active_run_ids"])
+            self.assertEqual(service.state()["max_parallel_runs"], 3)
+            runs = [service.create_run({"name": f"并发 {i}", "recipe_id": "hd1910-flat", "kind": "smoke"})
+                    for i in range(3)]
+            state = service.state()
+            self.assertEqual(sorted(r["id"] for r in runs), state["active_run_ids"])
+            self.assertEqual(state["active_run_id"], min(r["id"] for r in runs))
+            with self.assertRaises(StudioError) as caught:
+                service.create_run({"name": "第四个", "recipe_id": "hd1910-flat", "kind": "smoke"})
+            self.assertIn("并行训练位已满（3/3）", caught.exception.error)
+            for run in runs:
+                wait_for(service, run["id"], lambda r: r["status"] == "completed")
+            self.assertFalse(service.state()["active_run_ids"])
+            self.assertIsNone(service.state()["active_run_id"])
+        finally:
+            service.shutdown()
+
+    def test_default_capacity_is_one_run(self):
+        self.assertEqual(self.service.state()["max_parallel_runs"], 1)
+        self.create()
+        with self.assertRaises(StudioError):
+            self.create()
+
     def test_smoke_gate_compares_seed_lr_and_full_canonical_profile(self):
         profile = {"schema": "microduck-studio-duck-profile/v1", "body": {"total_g": 880, "head_g": 100}}
         smoke = self.create(profile=profile)

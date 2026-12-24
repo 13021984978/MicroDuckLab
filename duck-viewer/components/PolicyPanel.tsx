@@ -830,6 +830,12 @@ export function PolicyPanel({
 
   // Ask before erasing: the ✕ only ever OPENS the dialog. Disarms first, so a
   // chip armed a moment ago can't fire an assign at the dialog behind it.
+  /** 真实的 run 目录名。**不能**用 label：label 是给人看的（「鞠躬 · d91a41」
+   *  或带「（未完成）」），拿它去删会被服务端的 run 名校验拒掉（422）。 */
+  const runNameOf = (p: { id: string; label: string }): string =>
+    p.id.startsWith("run:") ? p.id.slice(4) : p.id.startsWith("ckpt:")
+      ? p.id.slice(5).split("@")[0] : p.label;
+
   const askDelete = (target: DeleteTarget) => {
     disarm();
     setDeleteErr(null);
@@ -1145,9 +1151,9 @@ export function PolicyPanel({
             onBlur={() => setHoverRow((h) => (h === row.p.id ? null : h))}
             onClick={() =>
               askDelete({
-                name: row.p.label,
+                name: runNameOf(row.p),
                 chain: false,
-                runs: [row.p.label],
+                runs: [runNameOf(row.p)],
                 bytes: row.p.sizeBytes ?? 0,
               })
             }
@@ -1248,7 +1254,7 @@ export function PolicyPanel({
               askDelete({
                 name: row.chain,
                 chain: true,
-                runs: row.stages.map((p) => p.label),
+                runs: row.stages.map((p) => runNameOf(p)),
                 bytes: row.stages.reduce((n, p) => n + (p.sizeBytes ?? 0), 0),
               })
             }

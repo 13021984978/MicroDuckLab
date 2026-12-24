@@ -77,20 +77,30 @@ export function onSlotsChange(fn: (s: ActionSlot[]) => void): () => void {
   return () => listeners.delete(fn);
 }
 
-/** 拖上来的动作：显式绑定，名字还空着就顺手用动作自己的标题。 */
+/** 拖上来的动作：显式绑定，槽位名字**始终**跟着这个动作走。
+ *
+ *  以前只在名字为空时才写 —— 于是拖到 1–3 号（预置写着「前滚翻/捡东西/踢腿」）
+ *  会一直显示旧名字，看起来像没换成。现在拖进来的是什么就叫什么；配方位一起
+ *  清掉，免得「配方位」和「显式绑定」两种语义混在同一个槽上。 */
 export function bindSlot(n: number, p: Policy) {
+  const title = (p.title || p.label || p.id || "").trim();
   commit(
     slots.map((s) =>
-      s.n === n
-        ? { ...s, policy: p.id, label: s.label || p.title || p.label }
-        : s
+      s.n === n ? { n: s.n, label: title, policy: p.id } : s
     )
   );
 }
 
-/** 右键清空：回到"配方位"（预置名还在）或彻底空着。 */
+/** 右键清空：回到出厂预置（预置名 + 配方位），4/5 就是空槽。 */
 export function clearSlot(n: number) {
-  commit(slots.map((s) => (s.n === n ? { ...s, policy: null } : s)));
+  const def = DEFAULT_SLOTS[n - 1];
+  commit(
+    slots.map((s) =>
+      s.n === n
+        ? { n: s.n, label: def?.label ?? "", recipe: def?.recipe, policy: null }
+        : s
+    )
+  );
 }
 
 /** 槽里到底跑哪个策略：显式绑定优先，否则按配方找库里最新的训练成果。 */

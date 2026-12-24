@@ -14,7 +14,7 @@ Approved direction: an independent English-named folder under `software`, a Chin
 - Checkpoint evaluation runs a bounded MuJoCo rollout on the GPU machine and records a video. An untrained CAD preview is labeled as a model preview. Demonstration animation is explicitly labeled as a motion illustration, never inference evidence.
 - Export uses the existing `scripts/export.py` with its embedded observation normalizer, then packages ONNX, effective configuration, optional profile, source/checkpoint provenance and available evaluation evidence. Demonstration export contains no fake ONNX or PT file.
 - Duck profile data is archived and summarized for compatibility review. Calibration, masses and inertia are not silently applied to physics.
-- One active GPU operation at a time. Invalid transitions and mismatched checkpoints are rejected by the server.
+- One active GPU operation by default (`--max-parallel 1`); a classroom host raises the capacity so N students can start at once, and every training/evaluate/export job holds one slot. Invalid transitions and mismatched checkpoints are rejected by the server.
 
 ## Interface
 
@@ -30,7 +30,7 @@ Default listener is loopback. Non-loopback hosting requires an explicit access t
 
 ## API contract (v1)
 
-- `GET /api/state`: `{mode, environment, recipes, runs, active_run_id}`.
+- `GET /api/state`: `{mode, environment, recipes, runs, active_run_id, active_run_ids, max_parallel_runs}` (`active_run_id` is the smallest occupied slot, for old callers).
 - `GET /api/environment`: environment diagnostic.
 - `GET /api/runs/{id}`: full run, `metrics`, `checkpoints`, `logs` and effective `config`.
 - `POST /api/runs`: `{name, recipe_id, kind, config, profile?}` → `{run}` (201). `kind` is `smoke` or `train`.
