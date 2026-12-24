@@ -91,3 +91,5 @@ training-stack/software/training-studio/state/
 training-stack/software/training-studio/state-real/runs/
 training-stack/**/.pytest_cache/
 _logs/
+# deploy/ops 运行时产物
+ops/run/
