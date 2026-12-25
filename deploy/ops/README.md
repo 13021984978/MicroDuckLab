@@ -161,6 +161,7 @@ bash deploy/ops/start-relay.sh
 | 症状 | 看这里 |
 | --- | --- |
 | 页面能开、数据全空 / `/labapi` 403 | `DUCK_LAB_ALLOWED_ORIGINS` 少了自己的 IP 或域名 |
+| 左上角一直「离线」，鸭子却在动 | WebSocket 握手被 lab 判 403（`close(1008)`）：握手一定带 `Origin`，白名单不认就关。`env.sh` 现在会从 `run/relay.env` 自动补 `RELAY_HOST`，改完要**连看护一起重启**（`pkill -f watch-relay` 后 `bash deploy/ops/boot.sh`），否则旧看护用老环境重启 lab |
 | 训练台 403 `Host 不被允许` | `STUDIO_ALLOWED_HOSTS`（`start-studio.sh` 自动带 `RELAY_HOST`，临时域名用 `STUDIO_EXTRA_HOSTS`） |
 | 训练台 `ready:false` | `curl 127.0.0.1/api/environment`，多半是没 `uv sync` 或 CUDA 不可见 |
 | 点「开始训练」报 `[Errno 2] 'uv'` | 训练台的 PATH 里没有 `~/.local/bin`（`start-studio.sh` 已处理） |

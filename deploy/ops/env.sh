@@ -32,6 +32,26 @@ if [ -n "$DUCK_LAB_RELAY_ORIGIN" ]; then
   export DUCK_LAB_ALLOWED_ORIGINS
 fi
 
+# 中继配置只写一份：run/relay.env（RELAY_HOST / RELAY_TOKEN / 端口）。在这里就
+# source 进来，是因为白名单必须认识公网 host —— 浏览器给 WebSocket 握手总会带
+# Origin，lab 的 origin_allowed() 不认就 close(1008)，页面左上角直接显示「离线」
+# （而 HTTP 同源 GET 不带 Origin，所以数据看着还是好的）。
+#
+# 之前这段追加只写在 start-relay.sh 里：一旦 watch-relay.sh 把 lab 重启（崩溃、
+# 内存压力、手动 kill），新进程的白名单就少了公网 IP，全班立刻「离线」。
+RELAY_ENV="$OPS_DIR/run/relay.env"
+if [ -f "$RELAY_ENV" ]; then
+  # shellcheck disable=SC1090
+  . "$RELAY_ENV"
+fi
+if [ -n "${RELAY_HOST:-}" ]; then
+  case ",$DUCK_LAB_ALLOWED_ORIGINS," in
+    *",$RELAY_HOST,"*) ;;
+    *) DUCK_LAB_ALLOWED_ORIGINS="$DUCK_LAB_ALLOWED_ORIGINS,$RELAY_HOST"
+       export DUCK_LAB_ALLOWED_ORIGINS ;;
+  esac
+fi
+
 export LAB_PORT=8788
 
 # 课堂并发策略。默认值 = 每个任务吃满 32 env（一次只能跑 1 个任务）。
