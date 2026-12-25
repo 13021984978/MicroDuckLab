@@ -11,7 +11,6 @@ OPS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$OPS/env.sh"
 RUN="$OPS/run"
 STUDIO="$APP_ROOT/training-stack/software/training-studio"
-PY312="${PY312:-/etc/dsw/runtime/python_3_12/bin/python3.12}"
 PORT="${STUDIO_PORT:-80}"
 # 训练位：14 个座位同时按「开始训练」。每个任务是独立进程，显存按任务数分配，
 # 所以教室里每人的并行环境数由 stress/driver 侧传小值（默认 2048 是单任务用的）。
@@ -19,6 +18,10 @@ MAX_PARALLEL="${STUDIO_MAX_PARALLEL_RUNS:-14}"
 mkdir -p "$RUN"
 
 [ -f "$RUN/relay.env" ] && source "$RUN/relay.env"
+# relay.env 先读：它同时决定 Host 白名单和 PY312。DSW 自带的 python3.12 是定制
+# glibc 构建，import torch 时找不到系统 libstdc++ —— PY312 写进 relay.env，开机
+# 自启（boot.sh 不经过交互 shell）才不会退回那份坏的。
+PY312="${PY312:-/etc/dsw/runtime/python_3_12/bin/python3.12}"
 export STUDIO_ALLOWED_HOSTS="${DUCK_LAB_PUBLIC_HOST:-},${RELAY_HOST:-}${STUDIO_EXTRA_HOSTS:+,$STUDIO_EXTRA_HOSTS}"
 export LAB_BASE="${LAB_BASE:-http://127.0.0.1:$LAB_PORT}"
 # 训练子进程靠 `uv run --frozen` 起引擎；uv 装在 ~/.local/bin，而 nohup 继承的

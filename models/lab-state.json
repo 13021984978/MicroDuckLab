@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "ducks": [
+    {
+      "id": "d3",
+      "label": "\u8001\u5e081 \u7684 microduck",
+      "policy": "run:teach-imitate-\u97a0\u8eac_\u5f35\u54f2\u6db5-897488",
+      "onnxPath": "/mnt/workspace/MicroDuckLab/microduck_local/runs/teach-imitate-\u97a0\u8eac_\u5f35\u54f2\u6db5-897488/policy.onnx",
+      "robot": "microduck",
+      "owner": 0,
+      "showcase": false,
+      "createdAt": 1798164459.5153015
+    },
+    {
+      "id": "d4",
+      "label": "\u5b66\u751f4 \u7684 microduck \u00b7 \u7ad9",
+      "policy": null,
+      "onnxPath": null,
+      "robot": "microduck",
+      "owner": 4,
+      "showcase": false,
+      "pose": "stand",
+      "createdAt": 1798164868.2933917
+    },
+    {
+      "id": "d5",
+      "label": "\u5b66\u751f4 \u7684 microduck \u00b7 \u7ad9 2",
+      "policy": null,
+      "onnxPath": null,
+      "robot": "microduck",
+      "owner": 4,
+      "showcase": false,
+      "pose": "stand",
+      "createdAt": 1798164868.586683
+    },
+    {
+      "id": "d1",
+      "label": "imitate \u00b7 \u201c\u97a0\u8eac \u5f35\u54f2\u6db5\u201d",
+      "policy": "run:teach-imitate-\u97a0\u8eac_\u5f35\u54f2\u6db5-897488",
+      "onnxPath": null,
+      "robot": "microduck",
+      "owner": 2,
+      "showcase": false,
+      "createdAt": 1798170160.2084782
+    },
+    {
+      "id": "trainee",
+      "label": "\ud83c\udfac imitate-\u6447\u5934\u6643\u8111-77d3bb \u2714",
+      "policy": "run:teach-imitate-\u6447\u5934\u6643\u8111-77d3bb",
+      "onnxPath": "/mnt/workspace/MicroDuckLab/microduck_local/runs/teach-imitate-\u6447\u5934\u6643\u8111-77d3bb/policy.onnx",
+      "robot": "microduck",
+      "showcase": false,
+      "createdAt": 1798170171.8932662
+    },
+    {
+      "id": "d6",
+      "label": "imitate \u00b7 \u201c\u611f\u8c22 \u77f3\u6653\u81f3\u201d",
+      "policy": "run:teach-imitate-\u611f\u8c22_\u77f3\u6653\u81f3-8c3730",
+      "onnxPath": null,
+      "robot": "microduck",
+      "owner": 2,
+      "showcase": false,
+      "createdAt": 1798170257.084179
+    },
+    {
+      "id": "d0",
+      "label": "imitate \u00b7 \u201c\u97a0\u8eac \u5f35\u54f2\u6db5\u201d",
+      "policy": "run:teach-imitate-\u97a0\u8eac_\u5f35\u54f2\u6db5-897488",
+      "onnxPath": null,
+      "robot": "microduck",
+      "owner": 5,
+      "showcase": false,
+      "createdAt": 1798170565.3817506
+    },
+    {
+      "id": "d2",
+      "label": "\u5b66\u751f3 \u7684 microduck",
+      "policy": "run:teach-imitate-\u7761\u89c9_\u77f3\u6653\u81f3-7c7c23",
+      "onnxPath": null,
+      "robot": "microduck",
+      "owner": 3,
+      "showcase": false,
+      "createdAt": 1798170578.3522732
+    },
+    {
+      "id": "d7",
+      "label": "imitate \u00b7 \u201c\u6311\u8845\u201d",
+      "policy": "run:teach-imitate-\u6311\u8845-fb4a84",
+      "onnxPath": null,
+      "robot": "microduck",
+      "owner": 1,
+      "showcase": false,
+      "createdAt": 1798170633.0486822
+    },
+    {
+      "id": "trainee2",
+      "label": "\ud83c\udfac imitate-\u6311\u8845-dbcc22 \u2714",
+      "policy": "run:teach-imitate-\u6311\u8845-dbcc22",
+      "onnxPath": "/mnt/workspace/MicroDuckLab/microduck_local/runs/teach-imitate-\u6311\u8845-dbcc22/policy.onnx",
+      "robot": "microduck",
+      "showcase": false,
+      "createdAt": 1798170883.5195973
+    }
+  ]
+}

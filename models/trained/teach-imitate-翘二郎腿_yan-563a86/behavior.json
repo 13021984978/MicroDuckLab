@@ -1,0 +1,35 @@
+{
+  "behavior": "imitate",
+  "steps": 8000000,
+  "weights": {
+    "pose_match": 5.0,
+    "head_match": 3.0,
+    "rotation_match": 0.5,
+    "on_feet": 1.0,
+    "stay_upright": 1.0,
+    "no_slip": 1.0,
+    "no_spin": 0.6,
+    "gentle_head": 0.0,
+    "soft_landings": 0.0,
+    "no_limit_parking": 1.2,
+    "save_energy": 0.3,
+    "smooth_moves": 0.6,
+    "jitter": 1.0,
+    "stick_it": 9.0,
+    "travel": 0.0,
+    "fall_penalty": 0.0
+  },
+  "symmetry_coef": 0.0,
+  "desired_kl": null,
+  "net_arch": "512,256,128",
+  "shared_trunk": false,
+  "n_epochs": 5,
+  "clip": "\u7fd8\u4e8c\u90ce\u817f-yan",
+  "env": {
+    "MICRODUCK_BASE_ENVS": "2",
+    "MICRODUCK_CLIP": "\u7fd8\u4e8c\u90ce\u817f-yan",
+    "MICRODUCK_FAIR_DIV": "8",
+    "MICRODUCK_MIN_JOB_ENVS": "2",
+    "MICRODUCK_TRAIN_DEVICE": "cuda"
+  }
+}

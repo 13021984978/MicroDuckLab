@@ -71,8 +71,19 @@ remotePort = $RELAY_REMOTE_PORT
 EOF
 chmod 600 "$RUN/frpc.toml"
 
-if [ -f "$RUN/frpc.pid" ] && kill -0 "$(cat "$RUN/frpc.pid")" 2>/dev/null; then
-  echo "frpc: already running (pid $(cat "$RUN/frpc.pid"))"
+# 去重看"有没有进程在用这个配置文件"，不是 pid 文件：pid 文件被删/残留时会再起
+# 一个 frpc，两个客户端抢同一个代理名，服务端只回 `proxy [ducklab] already exists`，
+# 浏览器侧表现就是"连不上"（2026-12-25 现场出现过 8 个 frpc 抢一个名字）。
+_dup=""
+for _p in /proc/[0-9]*; do
+  [ -r "$_p/cmdline" ] || continue
+  if tr '\0' ' ' < "$_p/cmdline" 2>/dev/null | grep -q "frpc .*$RUN/frpc.toml"; then
+    _dup="${_p#/proc/}"
+  fi
+done
+if [ -n "$_dup" ]; then
+  echo "$_dup" > "$RUN/frpc.pid"
+  echo "frpc: already running (pid $_dup)"
 else
   nohup /usr/local/bin/frpc -c "$RUN/frpc.toml" > "$RUN/frpc.log" 2>&1 &
   echo $! > "$RUN/frpc.pid"

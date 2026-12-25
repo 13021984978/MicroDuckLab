@@ -371,6 +371,7 @@ def _pin_mass_properties_to_walk(robot: mujoco.MjSpec) -> None:
         b.explicitinertial = r.explicitinertial
 
 
+@functools.lru_cache(maxsize=1)
 def scene_model() -> mujoco.MjModel:
     """The single-robot scene the viewer draws every duck from.
 

@@ -1,0 +1,184 @@
+diff --git a/deploy/ops/env.sh b/deploy/ops/env.sh
+index 96a022f..298c6e8 100755
+--- a/deploy/ops/env.sh
++++ b/deploy/ops/env.sh
+@@ -60,6 +60,11 @@ export LAB_PORT=8788
+ #   MICRODUCK_MIN_JOB_ENVS=2 → 允许最小 2 env 的任务（8 是出厂下限）
+ # 代价是每个任务慢 16 倍左右：总计算量不变，只是分法不同。
+ export MICRODUCK_FAIR_DIV="${MICRODUCK_FAIR_DIV:-8}"
++# 单任务 env 上限。env 预算按核数算（32 核 → 149 env），FAIR_DIV 只表示"假设几个
++# 座位在平分"，不设上限时扩容后每个任务反而分到 10-18 env：实测 0.30 核/env，
++# 14 个座位 ≈ 116 env ≈ 35 核 > 32 核 —— 50 Hz 主循环被饿死，页面 98% CPU 卡住。
++# BASE_ENVS 就是 /teach 里 min(BASE_ENVS, free//FAIR_DIV) 那一层的上限。
++export MICRODUCK_BASE_ENVS="${MICRODUCK_BASE_ENVS:-2}"
+ export MICRODUCK_MIN_JOB_ENVS="${MICRODUCK_MIN_JOB_ENVS:-2}"
+ 
+ # The Cloudflare dashboard shows a whole command line (`cloudflared.exe service
+diff --git a/deploy/ops/start-relay.sh b/deploy/ops/start-relay.sh
+index c2a23bf..961d98e 100755
+--- a/deploy/ops/start-relay.sh
++++ b/deploy/ops/start-relay.sh
+@@ -71,8 +71,19 @@ remotePort = $RELAY_REMOTE_PORT
+ EOF
+ chmod 600 "$RUN/frpc.toml"
+ 
+-if [ -f "$RUN/frpc.pid" ] && kill -0 "$(cat "$RUN/frpc.pid")" 2>/dev/null; then
+-  echo "frpc: already running (pid $(cat "$RUN/frpc.pid"))"
++# 去重看"有没有进程在用这个配置文件"，不是 pid 文件：pid 文件被删/残留时会再起
++# 一个 frpc，两个客户端抢同一个代理名，服务端只回 `proxy [ducklab] already exists`，
++# 浏览器侧表现就是"连不上"（2026-12-25 现场出现过 8 个 frpc 抢一个名字）。
++_dup=""
++for _p in /proc/[0-9]*; do
++  [ -r "$_p/cmdline" ] || continue
++  if tr '\0' ' ' < "$_p/cmdline" 2>/dev/null | grep -q "frpc .*$RUN/frpc.toml"; then
++    _dup="${_p#/proc/}"
++  fi
++done
++if [ -n "$_dup" ]; then
++  echo "$_dup" > "$RUN/frpc.pid"
++  echo "frpc: already running (pid $_dup)"
+ else
+   nohup /usr/local/bin/frpc -c "$RUN/frpc.toml" > "$RUN/frpc.log" 2>&1 &
+   echo $! > "$RUN/frpc.pid"
+diff --git a/deploy/ops/start-studio.sh b/deploy/ops/start-studio.sh
+index 357edab..d9942b3 100755
+--- a/deploy/ops/start-studio.sh
++++ b/deploy/ops/start-studio.sh
+@@ -11,7 +11,6 @@ OPS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ source "$OPS/env.sh"
+ RUN="$OPS/run"
+ STUDIO="$APP_ROOT/training-stack/software/training-studio"
+-PY312="${PY312:-/etc/dsw/runtime/python_3_12/bin/python3.12}"
+ PORT="${STUDIO_PORT:-80}"
+ # 训练位：14 个座位同时按「开始训练」。每个任务是独立进程，显存按任务数分配，
+ # 所以教室里每人的并行环境数由 stress/driver 侧传小值（默认 2048 是单任务用的）。
+@@ -19,6 +18,10 @@ MAX_PARALLEL="${STUDIO_MAX_PARALLEL_RUNS:-14}"
+ mkdir -p "$RUN"
+ 
+ [ -f "$RUN/relay.env" ] && source "$RUN/relay.env"
++# relay.env 先读：它同时决定 Host 白名单和 PY312。DSW 自带的 python3.12 是定制
++# glibc 构建，import torch 时找不到系统 libstdc++ —— PY312 写进 relay.env，开机
++# 自启（boot.sh 不经过交互 shell）才不会退回那份坏的。
++PY312="${PY312:-/etc/dsw/runtime/python_3_12/bin/python3.12}"
+ export STUDIO_ALLOWED_HOSTS="${DUCK_LAB_PUBLIC_HOST:-},${RELAY_HOST:-}${STUDIO_EXTRA_HOSTS:+,$STUDIO_EXTRA_HOSTS}"
+ export LAB_BASE="${LAB_BASE:-http://127.0.0.1:$LAB_PORT}"
+ # 训练子进程靠 `uv run --frozen` 起引擎；uv 装在 ~/.local/bin，而 nohup 继承的
+diff --git a/microduck_local/src/microduck_local/viz_server.py b/microduck_local/src/microduck_local/viz_server.py
+index 56bc29b..7cea2d2 100644
+--- a/microduck_local/src/microduck_local/viz_server.py
++++ b/microduck_local/src/microduck_local/viz_server.py
+@@ -1695,7 +1695,7 @@ class Duck:
+ 
+ # ------------------------------------------------------------ policy loading
+ 
+-@lru_cache(maxsize=4)
++@lru_cache(maxsize=32)
+ def _scene_to_env(model) -> tuple[tuple[int, int], ...]:
+     """For each body of `GET /scene`, in scene order: (index of the body of
+     the same name in `model`, or -1; index of its scene PARENT resolved the
+@@ -2837,7 +2837,7 @@ class TrainingJob:
+             log = open(self.dir / "train.log", "a")
+             # …including the STAGE's knobs: a task curriculum steers its
+             # trainer exactly as a trick's does, through the environment.
+-            return subprocess.Popen(
++            return _niced(subprocess.Popen(
+                 cmd, stdout=log, stderr=subprocess.STDOUT,
+                 cwd=str(Path(__file__).resolve().parents[2]),
+                 # MICRODUCK_RUN_TITLE: the trainer writes the run's record
+@@ -2845,7 +2845,7 @@ class TrainingJob:
+                 # job — "Perform “g1-front-kick”" is the name the person
+                 # watching it saw, so it is the name the palette should keep.
+                 env={**os.environ, "MICRODUCK_RUN_TITLE": self.display_title(),
+-                     **TRAINER_THREAD_CAPS, **self._job_env()})
++                     **TRAINER_THREAD_CAPS, **self._job_env()}))
+         cmd = [sys.executable, "-m", "microduck_local.train_behavior",
+                self.behavior.id, "--run-name", self.run_name,
+                "--envs", str(self.envs), "--steps", str(self.total_steps),
+@@ -2863,10 +2863,10 @@ class TrainingJob:
+         log = open(self.dir / "train.log", "a")
+         # Stage env knobs (spawn windows etc.) ride the subprocess
+         # environment — the trainer itself stays curriculum-agnostic.
+-        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+-                                cwd=str(Path(__file__).resolve().parents[2]),
+-                                env={**os.environ, **TRAINER_THREAD_CAPS,
+-                                     **self._job_env()})
++        return _niced(subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
++                                       cwd=str(Path(__file__).resolve().parents[2]),
++                                       env={**os.environ, **TRAINER_THREAD_CAPS,
++                                            **self._job_env()}))
+ 
+     def _wrote_terminal_record(self) -> bool:
+         """Did this stage write the `{"done": true}` line `train.py` emits last?
+@@ -3991,6 +3991,22 @@ imitation_behavior = lab_robots.imitation_behavior
+ TRAINER_THREAD_CAPS = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+                        "OPENBLAS_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"}
+ 
++#: 训练子进程的 nice 值。线程数压到 1 只解决"线程抢核"，没解决"进程抢核"：实测每个
++#: trainer 主进程固定吃 1.65 核（PPO 更新 + 模型），14 个座位就是 23 核，再加每 env
++#: ~0.3 核的物理步进，32 核教室会被占满 —— 50 Hz 主循环拿不到 CPU，/seats 要 7-11 秒，
++#: 页面表现为"CPU 98% 卡死、只有几只鸭子还在画"。让训练让路（nice 10）后同样的任务
++#: 数下 /seats 回到毫秒级；不减少任何计算量，优先级可逆。
++TRAINER_NICE = int(os.environ.get("MICRODUCK_TRAINER_NICE") or 10)
++
++
++def _niced(proc: "subprocess.Popen") -> "subprocess.Popen":
++    """把刚 spawn 的训练进程（及其继承 nice 的子进程）降到 TRAINER_NICE。"""
++    try:
++        os.setpriority(os.PRIO_PROCESS, proc.pid, TRAINER_NICE)
++    except (OSError, AttributeError):
++        pass
++    return proc
++
+ class LabState:
+     def __init__(self, ducks: list[Duck]):
+         self.ducks = ducks
+@@ -8592,7 +8608,8 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
+             training = bool(st.job and st.job.status == "training")
+             doomed: list[Duck] = []
+             now = time.monotonic()
+-            for d in st.ducks:
++            duck_slots = len(st.ducks)
++            for _slot, d in enumerate(st.ducks):
+                 remote = st.remotes.get(d.id)
+                 if remote is not None and now - remote["until"] > DRIVE_LOST_S:
+                     # Nobody has touched this pad for ten seconds: the page is
+@@ -8690,6 +8707,13 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
+                 if (training and d.id.startswith("helper")
+                         and (tick & 1)):
+                     continue
++                # 扩容后真正的瓶颈不是核数，是这一轮 **同步** 的 tick：d.tick() 里每只
++                # 鸭子在 lab 自己的线程上跑 ONNX 推理 + MuJoCo 步进，再拼 pose/ghosts/
++                # JSON（几乎全是 Python，受 GIL 限制）。鸭子多于 4 只时按序号错峰：
++                # 每 tick 只步进一半，每只仍是 25 Hz（广播本来就是 25 Hz），单轮同步
++                # 耗时减半，循环能一直跑下去。
++                if duck_slots > 4 and ((tick + _slot) & 1):
++                    continue
+                 try:
+                     d.tick()
+                 except Exception as e:
+@@ -8936,6 +8960,13 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
+                     st.sending.add(c)
+                     asyncio.create_task(push_frame(c, frame))
+             next_t += 1.0 / TICK_HZ
++            # 落后超过一整帧就丢掉欠账、从现在重新起算。原来只有 sleep(max(0, ...))：
++            # 某轮一旦超时，next_t 就永远落在 now 之后，sleep 变成 0 —— 空转追帧，
++            # CPU 打满而画面更慢，任务停了也停不下来。帧是最新一帧覆盖的状态量，
++            # 丢帧不丢信息。
++            _now_t = time.monotonic()
++            if next_t < _now_t - 1.0 / TICK_HZ:
++                next_t = _now_t
+             await asyncio.sleep(max(0.0, next_t - time.monotonic()))
+ 
+     # ---------------------------------------------------------------- the page
+diff --git a/microduck_local/src/microduck_local/world/compose.py b/microduck_local/src/microduck_local/world/compose.py
+index 9433902..7b160a6 100644
+--- a/microduck_local/src/microduck_local/world/compose.py
++++ b/microduck_local/src/microduck_local/world/compose.py
+@@ -371,6 +371,7 @@ def _pin_mass_properties_to_walk(robot: mujoco.MjSpec) -> None:
+         b.explicitinertial = r.explicitinertial
+ 
+ 
++@functools.lru_cache(maxsize=1)
+ def scene_model() -> mujoco.MjModel:
+     """The single-robot scene the viewer draws every duck from.
+ 

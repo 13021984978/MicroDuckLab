@@ -1695,7 +1695,7 @@ class Duck:
 
 # ------------------------------------------------------------ policy loading
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=32)
 def _scene_to_env(model) -> tuple[tuple[int, int], ...]:
     """For each body of `GET /scene`, in scene order: (index of the body of
     the same name in `model`, or -1; index of its scene PARENT resolved the
@@ -2837,7 +2837,7 @@ class TrainingJob:
             log = open(self.dir / "train.log", "a")
             # …including the STAGE's knobs: a task curriculum steers its
             # trainer exactly as a trick's does, through the environment.
-            return subprocess.Popen(
+            return _niced(subprocess.Popen(
                 cmd, stdout=log, stderr=subprocess.STDOUT,
                 cwd=str(Path(__file__).resolve().parents[2]),
                 # MICRODUCK_RUN_TITLE: the trainer writes the run's record
@@ -2845,7 +2845,7 @@ class TrainingJob:
                 # job — "Perform “g1-front-kick”" is the name the person
                 # watching it saw, so it is the name the palette should keep.
                 env={**os.environ, "MICRODUCK_RUN_TITLE": self.display_title(),
-                     **TRAINER_THREAD_CAPS, **self._job_env()})
+                     **TRAINER_THREAD_CAPS, **self._job_env()}))
         cmd = [sys.executable, "-m", "microduck_local.train_behavior",
                self.behavior.id, "--run-name", self.run_name,
                "--envs", str(self.envs), "--steps", str(self.total_steps),
@@ -2863,10 +2863,10 @@ class TrainingJob:
         log = open(self.dir / "train.log", "a")
         # Stage env knobs (spawn windows etc.) ride the subprocess
         # environment — the trainer itself stays curriculum-agnostic.
-        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                cwd=str(Path(__file__).resolve().parents[2]),
-                                env={**os.environ, **TRAINER_THREAD_CAPS,
-                                     **self._job_env()})
+        return _niced(subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                       cwd=str(Path(__file__).resolve().parents[2]),
+                                       env={**os.environ, **TRAINER_THREAD_CAPS,
+                                            **self._job_env()}))
 
     def _wrote_terminal_record(self) -> bool:
         """Did this stage write the `{"done": true}` line `train.py` emits last?
@@ -3990,6 +3990,22 @@ imitation_behavior = lab_robots.imitation_behavior
 #: SubprocVecEnv 里的物理步进，那不是 BLAS 线程。
 TRAINER_THREAD_CAPS = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                        "OPENBLAS_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"}
+
+#: 训练子进程的 nice 值。线程数压到 1 只解决"线程抢核"，没解决"进程抢核"：实测每个
+#: trainer 主进程固定吃 1.65 核（PPO 更新 + 模型），14 个座位就是 23 核，再加每 env
+#: ~0.3 核的物理步进，32 核教室会被占满 —— 50 Hz 主循环拿不到 CPU，/seats 要 7-11 秒，
+#: 页面表现为"CPU 98% 卡死、只有几只鸭子还在画"。让训练让路（nice 10）后同样的任务
+#: 数下 /seats 回到毫秒级；不减少任何计算量，优先级可逆。
+TRAINER_NICE = int(os.environ.get("MICRODUCK_TRAINER_NICE") or 10)
+
+
+def _niced(proc: "subprocess.Popen") -> "subprocess.Popen":
+    """把刚 spawn 的训练进程（及其继承 nice 的子进程）降到 TRAINER_NICE。"""
+    try:
+        os.setpriority(os.PRIO_PROCESS, proc.pid, TRAINER_NICE)
+    except (OSError, AttributeError):
+        pass
+    return proc
 
 class LabState:
     def __init__(self, ducks: list[Duck]):
@@ -8592,7 +8608,8 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
             training = bool(st.job and st.job.status == "training")
             doomed: list[Duck] = []
             now = time.monotonic()
-            for d in st.ducks:
+            duck_slots = len(st.ducks)
+            for _slot, d in enumerate(st.ducks):
                 remote = st.remotes.get(d.id)
                 if remote is not None and now - remote["until"] > DRIVE_LOST_S:
                     # Nobody has touched this pad for ten seconds: the page is
@@ -8689,6 +8706,13 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
                 # Broadcast is already 25 Hz, so the viewer sees every pose.
                 if (training and d.id.startswith("helper")
                         and (tick & 1)):
+                    continue
+                # 扩容后真正的瓶颈不是核数，是这一轮 **同步** 的 tick：d.tick() 里每只
+                # 鸭子在 lab 自己的线程上跑 ONNX 推理 + MuJoCo 步进，再拼 pose/ghosts/
+                # JSON（几乎全是 Python，受 GIL 限制）。鸭子多于 4 只时按序号错峰：
+                # 每 tick 只步进一半，每只仍是 25 Hz（广播本来就是 25 Hz），单轮同步
+                # 耗时减半，循环能一直跑下去。
+                if duck_slots > 4 and ((tick + _slot) & 1):
                     continue
                 try:
                     d.tick()
@@ -8936,6 +8960,13 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
                     st.sending.add(c)
                     asyncio.create_task(push_frame(c, frame))
             next_t += 1.0 / TICK_HZ
+            # 落后超过一整帧就丢掉欠账、从现在重新起算。原来只有 sleep(max(0, ...))：
+            # 某轮一旦超时，next_t 就永远落在 now 之后，sleep 变成 0 —— 空转追帧，
+            # CPU 打满而画面更慢，任务停了也停不下来。帧是最新一帧覆盖的状态量，
+            # 丢帧不丢信息。
+            _now_t = time.monotonic()
+            if next_t < _now_t - 1.0 / TICK_HZ:
+                next_t = _now_t
             await asyncio.sleep(max(0.0, next_t - time.monotonic()))
 
     # ---------------------------------------------------------------- the page

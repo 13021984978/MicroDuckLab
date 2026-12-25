@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "model_api": 1,
+  "obs_len": 61,
+  "action_len": 14,
+  "robot": {
+    "model": "microduck",
+    "hw_rev": 1,
+    "control_hz": 50.0,
+    "servos": "hd1910"
+  },
+  "description": "Microduck policy exported from duck-lab run teach-imitate-翘二郎腿_yan-563a86.",
+  "policies": [
+    {
+      "file": "policy.onnx",
+      "kind": "perpetual",
+      "task_id": "Mjlab-VelStand-Rough-Backlash-MicroDuck",
+      "sha256": "abc687844f575660d2b63ea78e44baa365508102bcd99887456319c5dbdb7cc4",
+      "onnx_sha256": "abc687844f575660d2b63ea78e44baa365508102bcd99887456319c5dbdb7cc4",
+      "size_bytes": 795997
+    }
+  ],
+  "policy_file": "policy.onnx",
+  "sha256": "abc687844f575660d2b63ea78e44baa365508102bcd99887456319c5dbdb7cc4",
+  "onnx_sha256": "abc687844f575660d2b63ea78e44baa365508102bcd99887456319c5dbdb7cc4",
+  "size_bytes": 795997,
+  "task": "Mjlab-VelStand-Rough-Backlash-MicroDuck",
+  "name": "teach-imitate-翘二郎腿_yan-563a86"
+}

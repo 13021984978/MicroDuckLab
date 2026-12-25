@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "model_api": 1,
+  "obs_len": 61,
+  "action_len": 14,
+  "robot": {
+    "model": "microduck",
+    "hw_rev": 1,
+    "control_hz": 50.0,
+    "servos": "hd1910"
+  },
+  "description": "Microduck policy exported from duck-lab run teach-imitate-点头摇摆舞-3a7841.",
+  "policies": [
+    {
+      "file": "policy.onnx",
+      "kind": "perpetual",
+      "task_id": "Mjlab-VelStand-Rough-Backlash-MicroDuck",
+      "sha256": "16d495a43069a9de475d5b7f6fd9d4442f299bc2eb2b24e2b5cfdb441f5c4424",
+      "onnx_sha256": "16d495a43069a9de475d5b7f6fd9d4442f299bc2eb2b24e2b5cfdb441f5c4424",
+      "size_bytes": 795997
+    }
+  ],
+  "policy_file": "policy.onnx",
+  "sha256": "16d495a43069a9de475d5b7f6fd9d4442f299bc2eb2b24e2b5cfdb441f5c4424",
+  "onnx_sha256": "16d495a43069a9de475d5b7f6fd9d4442f299bc2eb2b24e2b5cfdb441f5c4424",
+  "size_bytes": 795997,
+  "task": "Mjlab-VelStand-Rough-Backlash-MicroDuck",
+  "name": "teach-imitate-点头摇摆舞-3a7841"
+}

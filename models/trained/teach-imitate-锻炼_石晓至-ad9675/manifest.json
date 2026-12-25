@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "model_api": 1,
+  "obs_len": 61,
+  "action_len": 14,
+  "robot": {
+    "model": "microduck",
+    "hw_rev": 1,
+    "control_hz": 50.0,
+    "servos": "hd1910"
+  },
+  "description": "Microduck policy exported from duck-lab run teach-imitate-锻炼_石晓至-ad9675.",
+  "policies": [
+    {
+      "file": "policy.onnx",
+      "kind": "perpetual",
+      "task_id": "Mjlab-VelStand-Rough-Backlash-MicroDuck",
+      "sha256": "d41e884c58e590585658d9d1f534c663b7c351810eab9739c0d05b0c585462f4",
+      "onnx_sha256": "d41e884c58e590585658d9d1f534c663b7c351810eab9739c0d05b0c585462f4",
+      "size_bytes": 795997
+    }
+  ],
+  "policy_file": "policy.onnx",
+  "sha256": "d41e884c58e590585658d9d1f534c663b7c351810eab9739c0d05b0c585462f4",
+  "onnx_sha256": "d41e884c58e590585658d9d1f534c663b7c351810eab9739c0d05b0c585462f4",
+  "size_bytes": 795997,
+  "task": "Mjlab-VelStand-Rough-Backlash-MicroDuck",
+  "name": "teach-imitate-锻炼_石晓至-ad9675"
+}

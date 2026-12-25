@@ -60,6 +60,11 @@ export LAB_PORT=8788
 #   MICRODUCK_MIN_JOB_ENVS=2 → 允许最小 2 env 的任务（8 是出厂下限）
 # 代价是每个任务慢 16 倍左右：总计算量不变，只是分法不同。
 export MICRODUCK_FAIR_DIV="${MICRODUCK_FAIR_DIV:-8}"
+# 单任务 env 上限。env 预算按核数算（32 核 → 149 env），FAIR_DIV 只表示"假设几个
+# 座位在平分"，不设上限时扩容后每个任务反而分到 10-18 env：实测 0.30 核/env，
+# 14 个座位 ≈ 116 env ≈ 35 核 > 32 核 —— 50 Hz 主循环被饿死，页面 98% CPU 卡住。
+# BASE_ENVS 就是 /teach 里 min(BASE_ENVS, free//FAIR_DIV) 那一层的上限。
+export MICRODUCK_BASE_ENVS="${MICRODUCK_BASE_ENVS:-2}"
 export MICRODUCK_MIN_JOB_ENVS="${MICRODUCK_MIN_JOB_ENVS:-2}"
 
 # The Cloudflare dashboard shows a whole command line (`cloudflared.exe service
