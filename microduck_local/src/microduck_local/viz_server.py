@@ -184,6 +184,7 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager, nullcontext
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 import psutil
@@ -6610,6 +6611,20 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
                                     filename=f"{name}.onnx")
         raise HTTPException(404, f"no exported policy in \u201c{name}\u201d yet")
 
+    def _attachment(filename: str) -> str:
+        """Content-Disposition for a download whose name may be non-ASCII.
+
+        HTTP header values travel as latin-1, so a Chinese run name inside
+        filename="..." makes uvicorn raise before the body is written — the browser
+        only reports it as a failed download ("无法下载 - 出现问题"). RFC 5987 puts
+        the real name in filename*, and an ASCII filename keeps old clients happy.
+        """
+        ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_",
+                            filename.encode("ascii", "ignore").decode()).strip("_")
+        return (f'attachment; filename="{ascii_name or "download"}"; '
+                f"filename*=UTF-8''{quote(filename, safe='')}")
+
+
     @app.get("/runs/{name}/policy-bundle.zip")
     def download_policy_bundle(name: str) -> Response:
         """The same zip the training studio ships: policy.onnx + manifest.json
@@ -6645,8 +6660,7 @@ def make_app(ducks: list[Duck], idle_exit_s: float = 0.0):
         buf.seek(0)
         return Response(
             content=buf.read(), media_type="application/zip",
-            headers={"Content-Disposition":
-                     f'attachment; filename="{name}-policy-bundle.zip"'})
+            headers={"Content-Disposition": _attachment(f"{name}-policy-bundle.zip")})
 
     # ---- \u2699 settings: BYOK Hugging Face token -----------------------------
     # The browser never sees the token again after POSTing it: GET returns a

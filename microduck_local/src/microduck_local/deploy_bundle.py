@@ -47,7 +47,12 @@ def _template_candidates() -> list[Path]:
     No absolute POSIX path: the same tree runs from C:\\ on Windows, where the
     studio keeps its state beside its own package.
     """
+    studio = _REPO / "training-stack" / "software" / "training-studio"
     return [
+        # This repo's own copy — the monorepo keeps the studio inside it, so the
+        # template is one directory away rather than a sibling clone.
+        studio / "state-real" / "deployment-template.json",
+        studio / "state" / "deployment-template.json",
         _REPO.parent / "microduck-replica" / "software" / "training-studio" / "state-real" / "deployment-template.json",
         _REPO / "deployment-template.json",
         Path.home() / ".microduck-deployment-template.json",
@@ -66,7 +71,10 @@ def template_default() -> Path:
 
 def _manifest_candidates() -> list[Path]:
     """A manifest taken from the same package the contract template came from."""
+    studio = _REPO / "training-stack" / "software" / "training-studio"
     return [
+        studio / "state-real" / "manifest-template.json",
+        studio / "state" / "manifest-template.json",
         _REPO.parent / "microduck-replica" / "software" / "training-studio" / "state-real" / "manifest-template.json",
         _REPO / "manifest-template.json",
         Path.home() / ".microduck-manifest-template.json",

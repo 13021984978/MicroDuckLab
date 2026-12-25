@@ -436,7 +436,7 @@ export async function fetchIk(
  *  2. 服务重启的那十几秒里第一次请求必然失败，所以同一个地址再试一次
  *     （间隔 400ms）—— 老师点保存时正好赶上重启，不该看到红色报错。
  *  3. 全部失败才报错，并列出试过哪些地址，方便一眼看出断在哪一段。 */
-async function labFetch(path: string, init?: RequestInit): Promise<Response> {
+export async function labFetch(path: string, init?: RequestInit): Promise<Response> {
   // 相对路径优先：`/labapi/...` 跟着当前页面的 origin 走，不受 host/端口/隧道域名的
   // 影响 —— 之前用绝对地址拼 host，一旦页面所在 origin 与拼接结果哪怕差一点点
   // （端口、hostname 大小写、反向代理前缀），浏览器就直接 failed to fetch。

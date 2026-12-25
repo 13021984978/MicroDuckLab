@@ -411,7 +411,10 @@ def create_server(service, host="127.0.0.1", port=8093, *, web_root=None, shared
             print(f"[lab] {self.command} {url} -> {code} "
                   f"({len(body)}B, origin={self.headers.get('Origin')})", flush=True)
             extra = {}
-            for key in ("Content-Encoding", "ETag", "Last-Modified"):
+            # Content-Disposition 必须跟着走：lab 的 /runs/<n>/policy-bundle.zip 靠它
+            # 给下载起名，丢在这里浏览器就只能用 a.download 的兜底名字。lab 现在只发
+            # ASCII filename + percent-encoded filename*，所以透传不会被 latin-1 掐死。
+            for key in ("Content-Encoding", "ETag", "Last-Modified", "Content-Disposition"):
                 value = upstream_headers.get(key) if upstream_headers else None
                 if value:
                     extra[key] = value

@@ -150,7 +150,7 @@ describe("clipProblem", () => {
     expect(clipProblem(clip({ keys: [key(0, 0, 0), key(1, 0, 0), key(0.5, 0, 0)] }))).toBe("key times must ascend");
     expect(clipProblem(clip({ duration: 0 }))).toBe("duration must be > 0");
     expect(clipProblem(clip({ duration: 0.5 }))).toBe("duration would cut off the last key");
-    const badName = "name: letters, digits, space, . _ - (starting alphanumeric)";
+    const badName = "name: letters (any language), digits, space, . _ - (starting with a letter/digit/_)";
     expect(clipProblem(clip({ name: "" }))).toBe(badName);
     expect(clipProblem(clip({ name: "-lead" }))).toBe(badName);
     expect(clipProblem(clip({ name: "a/b" }))).toBe(badName);

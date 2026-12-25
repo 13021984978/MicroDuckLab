@@ -26,7 +26,6 @@ import {
   type LabRobot,
   formatBytes,
   isRunPolicy,
-  LAB_HTTP,
   loadTeachRun,
   OUR_GROUPS,
   type LabClient,
@@ -42,6 +41,7 @@ import { assignDrag, clearAssignDrag, isCanvasAt, nearestDuck } from "@/lib/assi
 import { bindSlot, slotAt } from "@/lib/slots";
 import { loadJSON, saveJSON } from "@/lib/persist";
 import { modalIsOpen, setPolicyOpen, useTeachHeight } from "@/lib/ui";
+import { labFetch } from "@/lib/anim";
 import { Tip } from "./TeachPanel";
 import { pushToast } from "./Toasts";
 
@@ -331,10 +331,14 @@ function ExportBtn({ label, onAsk }: { label: string; onAsk: () => void }) {
  *  spells out which run, which file, and where the browser puts it. */
 function ExportDialog({
   target,
+  busy,
+  error,
   onCancel,
   onConfirm,
 }: {
   target: ExportTarget;
+  busy: boolean;
+  error: string | null;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -413,15 +417,37 @@ function ExportDialog({
             <span>{` · ${formatBytes(target.bytes)} in the run dir`}</span>
           ) : null}
         </div>
+        {error && (
+          <div
+            style={{
+              marginBottom: 12,
+              padding: "7px 9px",
+              borderRadius: 8,
+              background: "rgba(180,60,60,0.16)",
+              border: "1px solid rgba(220,90,90,0.5)",
+              color: "#ffd8d8",
+              wordBreak: "break-word",
+            }}
+          >
+            {error}
+          </div>
+        )}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <button ref={cancelRef} onClick={onCancel} style={btn}>
             Cancel
           </button>
           <button
             onClick={onConfirm}
-            style={{ ...btn, background: "#1f6f4a", border: "1px solid #2e8f61", color: "#eaf7ef" }}
+            disabled={busy}
+            style={{
+              ...btn,
+              background: busy ? "#1a3a2b" : "#1f6f4a",
+              border: "1px solid #2e8f61",
+              color: "#eaf7ef",
+              cursor: busy ? "wait" : "pointer",
+            }}
           >
-            Export .zip
+            {busy ? "Exporting…" : "Export .zip"}
           </button>
         </div>
       </div>
@@ -675,6 +701,8 @@ export function PolicyPanel({
   const [pendingExport, setPendingExport] = useState<ExportTarget | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportErr, setExportErr] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const ghostRef = useRef<HTMLDivElement | null>(null);
   const ghostSubRef = useRef<HTMLDivElement | null>(null);
@@ -847,29 +875,53 @@ export function PolicyPanel({
   const askExport = (target: ExportTarget) => {
     disarm();
     setPendingDelete(null);
+    setExportErr(null);
     setPendingExport(target);
   };
 
-  // The download itself: a plain anchor, created and clicked inside the
-  // confirm click so it stays inside the user gesture (same reason the PNG
-  // capture in lib/record is synchronous) — the browser streams the file
-  // straight from the lab and drops it in the Downloads folder.
+  // The download itself. NOT a bare `<a download>`: that hides every failure
+  // behind Chrome's "无法下载 - 出现问题", which is what a run without a
+  // deployable policy.onnx (409 + a Chinese explanation) used to look like.
+  // Fetch the bytes first, then hand them to the browser, so the server's own
+  // reason can be shown in the dialog.
   //
   // A ZIP, not the bare graph: the lab hands out the same three-file package
   // the training studio exports (policy.onnx + manifest.json +
   // deployment-contract.json), because the board's importer takes all three.
-  const confirmExport = () => {
-    if (!pendingExport) return;
+  const confirmExport = async () => {
+    if (!pendingExport || exporting) return;
     const { run } = pendingExport;
-    const a = document.createElement("a");
-    a.href = `${LAB_HTTP}/runs/${encodeURIComponent(run)}/policy-bundle.zip`;
-    a.download = `${run}-policy-bundle.zip`;
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    pushToast(`⤓ ${run}-policy-bundle.zip → downloads`);
-    setPendingExport(null);
+    setExporting(true);
+    setExportErr(null);
+    try {
+      const res = await labFetch(`/runs/${encodeURIComponent(run)}/policy-bundle.zip`);
+      if (!res.ok) {
+        let reason = `HTTP ${res.status}`;
+        try {
+          const body = (await res.json()) as { detail?: unknown };
+          if (typeof body?.detail === "string" && body.detail) reason = body.detail;
+        } catch {
+          /* not JSON — keep the status line */
+        }
+        throw new Error(reason);
+      }
+      const blob = await res.blob();
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = `${run}-policy-bundle.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      // iOS Safari and Firefox need the URL alive until the download starts.
+      setTimeout(() => URL.revokeObjectURL(href), 30_000);
+      pushToast(`⤓ ${run}-policy-bundle.zip → downloads`);
+      setPendingExport(null);
+    } catch (e) {
+      setExportErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExporting(false);
+    }
   };
 
   const confirmDelete = async () => {
@@ -1895,6 +1947,8 @@ export function PolicyPanel({
       )}
       {pendingExport && (
         <ExportDialog
+          busy={exporting}
+          error={exportErr}
           target={pendingExport}
           onCancel={() => setPendingExport(null)}
           onConfirm={confirmExport}
