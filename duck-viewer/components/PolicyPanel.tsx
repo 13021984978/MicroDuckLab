@@ -329,6 +329,14 @@ function ExportBtn({ label, onAsk }: { label: string; onAsk: () => void }) {
 /** Confirmation for an export. Nothing is downloaded until the user says so:
  *  Cancel is focused (Escape and a backdrop click cancel too), and the card
  *  spells out which run, which file, and where the browser puts it. */
+/** The name the browser saves the zip under. The run dir is what the server
+ *  needs; as a file name `teach-imitate-踢球_李云曈-ba4e9f` reads like a log
+ *  line, so the training prefix is dropped while the short id stays (two runs
+ *  of the same trick must not land on the same file). */
+function downloadName(run: string): string {
+  return `${run.replace(/^teach-(imitate-|stand-)?/, "")}-policy-bundle.zip`;
+}
+
 function ExportDialog({
   target,
   busy,
@@ -412,7 +420,7 @@ function ExportDialog({
           A run that is still training has no deployable policy.onnx yet; its export becomes available when it finishes.
         </div>
         <div style={{ color: "#8b93a3", marginBottom: 13 }}>
-          {`The browser saves it to your Downloads folder as ${target.run}-policy-bundle.zip`}
+          {`The browser saves it to your Downloads folder as ${downloadName(target.run)}`}
           {target.bytes ? (
             <span>{` · ${formatBytes(target.bytes)} in the run dir`}</span>
           ) : null}
@@ -909,13 +917,13 @@ export function PolicyPanel({
       const href = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = href;
-      a.download = `${run}-policy-bundle.zip`;
+      a.download = downloadName(run);
       document.body.appendChild(a);
       a.click();
       a.remove();
       // iOS Safari and Firefox need the URL alive until the download starts.
       setTimeout(() => URL.revokeObjectURL(href), 30_000);
-      pushToast(`⤓ ${run}-policy-bundle.zip → downloads`);
+      pushToast(`⤓ ${downloadName(run)} → downloads`);
       setPendingExport(null);
     } catch (e) {
       setExportErr(e instanceof Error ? e.message : String(e));
@@ -1185,7 +1193,10 @@ export function PolicyPanel({
             label={row.p.label}
             onAsk={() =>
               askExport({
-                run: row.p.label,
+                // MUST be the run dir, not the label: the label carries the
+                // " · ba4e9f" short id, and the server rejects it with
+                // "run name must be 1-96 chars…" (same trap as delete).
+                run: runNameOf(row.p),
                 label: row.p.label,
                 title: policyTitle(row.p),
                 bytes: row.p.sizeBytes,
@@ -1285,7 +1296,7 @@ export function PolicyPanel({
             })`}
             onAsk={() =>
               askExport({
-                run: picked.label,
+                run: runNameOf(picked),
                 label: `${row.chain.replace(/^teach-/, "")} (${
                   earlyPick ? `best stage, s${picked.stage}` : "final stage"
                 })`,
