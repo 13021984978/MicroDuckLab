@@ -93,3 +93,6 @@ training-stack/**/.pytest_cache/
 _logs/
 # deploy/ops 运行时产物
 ops/run/
+
+# deploy/ops 运行时产物（同 ops/run）
+deploy/ops/run/

@@ -27,9 +27,10 @@
 #                     cd training-stack/software/training && uv sync --frozen --python 3.12
 
 # 2) 中继配置
-mkdir -p ops/run                      # 运行时目录（pid/日志），不入库
-cp deploy/ops/relay.env.example ops/run/relay.env
-$EDITOR ops/run/relay.env             # 填 RELAY_HOST（ECS 公网 IP）与 RELAY_TOKEN
+mkdir -p deploy/ops/run               # 运行时目录（pid/日志/relay.env），不入库
+cp deploy/ops/relay.env.example deploy/ops/run/relay.env
+chmod 600 deploy/ops/run/relay.env
+$EDITOR deploy/ops/run/relay.env      # 填 RELAY_HOST（ECS 公网 IP）与 RELAY_TOKEN
 
 # 3) 起服务
 bash deploy/ops/start-relay.sh
@@ -46,21 +47,68 @@ setsid nohup bash deploy/ops/watch-relay.sh > /dev/null 2>&1 &
 
 ## 开机自启
 
-### DSW 实例（当前用法）
-
 容器 PID 1 是 `tini`，没有 systemd 也没有 cron；DSW 自己用 supervisord 拉起
-jupyter/dsw-agent。`install-autostart.sh` 往
-`/etc/dsw/sys_configs/supervisor/conf.d/` 写一个 `[program:microducklab]`，
-实例每次启动都会执行 `boot.sh`：
+jupyter/dsw-agent。所以「开机自启」要分两层看。
+
+### ⚠️ 关键事实：`/etc/dsw/sys_configs` 每次实例重启都会被 DSW 重置
+
+`install-autostart.sh` 写的
+`/etc/dsw/sys_configs/supervisor/conf.d/supervisor-microducklab.conf`
+**不在**持久层里。实例一重启，这个文件连同登记一起消失，服务不会自己起来
+（2026-12-25 实测：重启后 `supervisorctl status | grep microduck` 无输出、
+`ss -lnt` 里 8788/80 都没有、frpc 没在跑，而仓库和 `/usr/local/bin/frpc` 都还在）。
+换 systemd 也一样不行——这个容器里根本没有 systemd。
+
+可靠程度排序：
+
+| 方案 | 谁在什么时候触发 | 持久性 |
+| --- | --- | --- |
+| **DSW 控制台「启动命令」**（推荐，唯一真正「开机即跑」的） | 实例启动时由 DSW 执行 | 存在实例配置里，重启不丢 |
+| `install-autostart.sh` 注册进 supervisord | 下次 supervisord 启动时 | 只到本次实例生命周期 |
+| `/etc/profile.d/ducklab-boot.sh`（登录自愈钩子） | 任意登录 shell（开终端、ssh、JupyterLab terminal） | rootfs 持久（与 `/usr/local/bin/frpc` 同级），但**没人登录就不会触发** |
+
+### 推荐：控制台「启动命令」填一行
 
 ```bash
-bash deploy/ops/install-autostart.sh
-/etc/dsw/runtime/bin/supervisorctl -c /etc/dsw/sys_configs/supervisor.conf status | grep microduck
+bash /mnt/workspace/MicroDuckLab-git/deploy/ops/install-autostart.sh && bash /mnt/workspace/MicroDuckLab-git/deploy/ops/boot.sh
+```
+
+前半句顺手把 supervisor 登记补回来（这样即使 `watch-relay.sh` 被杀了，
+supervisord 也认得这个程序）；后半句等网络 → 起三层服务 → 挂看护。
+`boot.sh` 幂等，多触发几次不会起重复进程。
+
+### 手工/兜底
+
+```bash
+bash deploy/ops/install-autostart.sh   # 写 conf.d（并自动补 profile.d 钩子）
+bash deploy/ops/boot.sh                # 立刻拉起
+```
+
+`install-autostart.sh` 会检查 `/etc/profile.d/ducklab-boot.sh`，没有就补一份：
+任何登录 shell 发现 8788 没在听时，后台重新登记并跑 `boot.sh`。
+
+### 验证
+
+```bash
+# 1) supervisord 认不认这个程序。EXITED 是正常的：boot.sh 是一次性任务，跑完
+#    就退出，存活由 watch-relay.sh 负责；exitcodes=0 所以不算失败。
+/etc/dsw/runtime/bin/supervisorctl -c /etc/dsw/sys_configs/supervisor.conf status microducklab
+
+# 2) 三层都在？（两行：0.0.0.0:8788 和 127.0.0.1:80）
+ss -lnt | grep -E ':8788|:80 '
+pgrep -fa 'watch-relay|frpc|viz_server'
+
+# 3) 公网
+curl -o /dev/null -w '%{http_code}\n' http://<RELAY_HOST>/
+curl -o /dev/null -w '%{http_code}\n' http://<RELAY_HOST>/lab/
+
+# 4) 引导日志
+tail -20 deploy/ops/run/boot.log
 ```
 
 ### 普通 Linux 服务器
 
-用 systemd 即可（`boot.sh` 是幂等的，重复执行只会跳过已在跑的组件）：
+用 systemd 即可（`boot.sh` 幂等，重复执行只会跳过已在跑的组件）：
 
 ```ini
 # /etc/systemd/system/microducklab.service
@@ -82,13 +130,29 @@ WantedBy=multi-user.target
 sudo systemctl daemon-reload && sudo systemctl enable --now microducklab
 ```
 
+## 运行时目录 `deploy/ops/run/`
+
+pid、日志、渲染出的 `frpc.toml`、`relay.env` 全在这里（`.gitignore` 的
+`deploy/ops/run/`）。路径都由脚本位置推导，**仓库搬到哪里都直接能跑**，
+只要 `relay.env` 里填好中继地址：
+
+```bash
+mkdir -p deploy/ops/run
+cp deploy/ops/relay.env.example deploy/ops/run/relay.env && chmod 600 deploy/ops/run/relay.env
+$EDITOR deploy/ops/run/relay.env
+```
+
+`run/` 必须存在——supervisord 拒绝 `stdout_logfile` 指向不存在的目录
+（`CANT_REREAD: The directory named as part of the path ... does not exist`），
+`install-autostart.sh` 已自动 `mkdir -p`。
+
 ## 换机器 / 换 IP 时只改一处
 
-所有地址都从 `ops/run/relay.env` 的 `RELAY_HOST` 来（frpc 配置由
+所有地址都从 `deploy/ops/run/relay.env` 的 `RELAY_HOST` 来（frpc 配置由
 `start-relay.sh` 每次现渲染，白名单同步追加）。ECS 的公网 IP 变了：
 
 ```bash
-sed -i 's/^RELAY_HOST=.*/RELAY_HOST=<新 IP>/' ops/run/relay.env
+sed -i 's/^RELAY_HOST=.*/RELAY_HOST=<新 IP>/' deploy/ops/run/relay.env
 bash deploy/ops/start-relay.sh
 ```
 
@@ -100,7 +164,8 @@ bash deploy/ops/start-relay.sh
 | 训练台 403 `Host 不被允许` | `STUDIO_ALLOWED_HOSTS`（`start-studio.sh` 自动带 `RELAY_HOST`，临时域名用 `STUDIO_EXTRA_HOSTS`） |
 | 训练台 `ready:false` | `curl 127.0.0.1/api/environment`，多半是没 `uv sync` 或 CUDA 不可见 |
 | 点「开始训练」报 `[Errno 2] 'uv'` | 训练台的 PATH 里没有 `~/.local/bin`（`start-studio.sh` 已处理） |
-| 全班突然「离线」 | `ops/run/watch-relay.log` + `ops/run/lab.log` 尾部的 traceback |
+| 全班突然「离线」 | `deploy/ops/run/watch-relay.log` + `lab.log` 尾部的 traceback |
+| 实例重启后全班连不上 | 开机自启没生效，见上「⚠️ 关键事实」；`bash deploy/ops/boot.sh` 立刻恢复 |
 | frpc `login to server failed` | ECS 挂了或安全组没放行 443；看护只记日志、不重启 ECS |
 
-日志都在 `ops/run/`：`lab.log`、`studio.log`、`frpc.log`、`watch-relay.log`、`boot.log`。
+日志都在 `deploy/ops/run/`：`lab.log`、`studio.log`、`frpc.log`、`watch-relay.log`、`boot.log`。
